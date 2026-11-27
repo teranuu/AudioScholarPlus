@@ -147,16 +147,20 @@ public class GeminiSmartRotationService {
 					} else {
 						throw e;
 					}
+				} catch (InvalidModelOutputException
+						| edu.cit.audioscholar.exception.GeminiStageRequestLimitException e) {
+					lastFailure = e;
+					logger.warn("Model {} could not complete this stage: {}", model, e.getMessage());
 				} catch (RuntimeException e) {
 					throw e;
 				}
 			}
 		}
 
-		if (lastFailure != null)
-			throw lastFailure;
 		if (earliestQuotaReset != null)
 			throw earliestQuotaReset;
+		if (lastFailure != null)
+			throw lastFailure;
 		throw new IllegalStateException("No Gemini models are configured");
 	}
 

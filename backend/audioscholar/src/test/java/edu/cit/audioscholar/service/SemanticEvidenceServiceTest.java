@@ -69,9 +69,9 @@ class SemanticEvidenceServiceTest {
 			return null;
 		}).when(firebase).saveData(eq("multiSourceStageCheckpoints"), anyString(), anyMap());
 		int[] requests = {0};
-		when(gemini.callSimpleTextAPI(anyString(), eq("many-pairs"),
-				org.mockito.ArgumentMatchers.startsWith("multi-source.semantic-pair-batch-"), anyMap()))
-				.thenAnswer(call -> {
+		when(gemini.callValidatedTextAPI(anyString(), eq("many-pairs"),
+				org.mockito.ArgumentMatchers.startsWith("multi-source.semantic-pair-batch-"), anyMap(),
+				org.mockito.ArgumentMatchers.any())).thenAnswer(call -> {
 					int request = requests[0]++;
 					int expectedBatch = request < 3 ? request : request - 1;
 					assertEquals("multi-source.semantic-pair-batch-" + expectedBatch + ".generateContent",
@@ -84,7 +84,8 @@ class SemanticEvidenceServiceTest {
 					for (com.fasterxml.jackson.databind.JsonNode pair : json.readTree(input))
 						response.add(
 								Map.of("pairId", pair.path("pairId").asText(), "duplicate", false, "confidence", 1.0));
-					return json.writeValueAsString(Map.of("pairs", response));
+					return call.<java.util.function.Function<String, ?>>getArgument(4)
+							.apply(json.writeValueAsString(Map.of("pairs", response)));
 				});
 		assertThrows(IllegalStateException.class,
 				() -> service.evaluate(job, new Summary("summary", "many-pairs", "merged")));
@@ -101,8 +102,9 @@ class SemanticEvidenceServiceTest {
 						.map(pair -> ((Map<?, ?>) pair).get("pairId")).distinct().count());
 		assertEquals(44, attributions.size());
 		assertFalse(job.isMeasurementIncomplete());
-		verify(gemini, times(8)).callSimpleTextAPI(anyString(), eq("many-pairs"),
-				org.mockito.ArgumentMatchers.startsWith("multi-source.semantic-pair-batch-"), anyMap());
+		verify(gemini, times(8)).callValidatedTextAPI(anyString(), eq("many-pairs"),
+				org.mockito.ArgumentMatchers.startsWith("multi-source.semantic-pair-batch-"), anyMap(),
+				org.mockito.ArgumentMatchers.any());
 	}
 	@Test
 	void groundedMergeRequiresEveryClaimAndPreservesBothContributors() throws Exception {
@@ -188,8 +190,10 @@ class SemanticEvidenceServiceTest {
 				anyMap()))
 				.thenReturn("{\"sources\":[{\"sourceFileId\":\"source-a\",\"keyPoints\":[\"claim A\"]},"
 						+ "{\"sourceFileId\":\"source-b\",\"keyPoints\":[\"claim B\"]}]}");
-		when(gemini.callSimpleTextAPI(anyString(), eq("job-1"),
-				eq("multi-source.semantic-pair-batch-0.generateContent"), anyMap())).thenReturn("{\"pairs\":[]}");
+		when(gemini.callValidatedTextAPI(anyString(), eq("job-1"),
+				eq("multi-source.semantic-pair-batch-0.generateContent"), anyMap(), org.mockito.ArgumentMatchers.any()))
+				.thenAnswer(
+						call -> call.<java.util.function.Function<String, ?>>getArgument(4).apply("{\"pairs\":[]}"));
 		when(firebase.queryCollection(eq("transcriptSegments"), eq("sourceFileId"), anyString())).thenReturn(List.of());
 
 		IllegalStateException failure = assertThrows(IllegalStateException.class,

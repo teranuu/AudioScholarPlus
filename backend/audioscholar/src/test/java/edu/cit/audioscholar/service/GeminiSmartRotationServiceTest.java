@@ -18,6 +18,20 @@ import edu.cit.audioscholar.exception.GeminiBudgetExceededException;
 class GeminiSmartRotationServiceTest {
 
 	@Test
+	void invalidOutputAdvancesToNextModel() {
+		var service = new GeminiSmartRotationService("first,second", 1, 1, 1);
+		var attempted = new java.util.ArrayList<String>();
+		String result = service.executeWithRotation(model -> {
+			attempted.add(model);
+			if (model.equals("first"))
+				throw new InvalidModelOutputException("invalid pair entry");
+			return "valid";
+		}, 1);
+		org.junit.jupiter.api.Assertions.assertEquals(java.util.List.of("first", "second"), attempted);
+		org.junit.jupiter.api.Assertions.assertEquals("valid", result);
+	}
+
+	@Test
 	void rotatesWhenModelIsUnavailable() {
 		GeminiSmartRotationService service = new GeminiSmartRotationService("missing-model, gemini-2.5-flash", 0, 0,
 				2.0);

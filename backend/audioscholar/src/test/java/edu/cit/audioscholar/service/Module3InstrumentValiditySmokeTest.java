@@ -163,9 +163,9 @@ class Module3InstrumentValiditySmokeTest {
 				.containsExactlyInAnyOrder("SOURCE_KEY_POINT_EXTRACTION", "DEDUPLICATION", "ATTRIBUTION", "ALIGNMENT");
 		org.mockito.Mockito.verify(harness.gemini, org.mockito.Mockito.times(1)).callSimpleTextAPI(anyString(),
 				anyString(), org.mockito.ArgumentMatchers.eq("multi-source.key-point-batch.generateContent"), anyMap());
-		org.mockito.Mockito.verify(harness.gemini, org.mockito.Mockito.times(1)).callSimpleTextAPI(anyString(),
+		org.mockito.Mockito.verify(harness.gemini, org.mockito.Mockito.times(1)).callValidatedTextAPI(anyString(),
 				anyString(), org.mockito.ArgumentMatchers.eq("multi-source.semantic-pair-batch-0.generateContent"),
-				anyMap());
+				anyMap(), org.mockito.ArgumentMatchers.any());
 
 		JsonNode manifest = harness.exportManifest();
 		assertThat(manifest.path("integrityIssues")).isEmpty();
@@ -387,9 +387,11 @@ class Module3InstrumentValiditySmokeTest {
 			when(gemini.callSimpleTextAPI(anyString(), anyString(),
 					org.mockito.ArgumentMatchers.eq("multi-source.key-point-batch.generateContent"), anyMap()))
 					.thenReturn(batchPoints());
-			when(gemini.callSimpleTextAPI(anyString(), anyString(),
-					org.mockito.ArgumentMatchers.eq("multi-source.semantic-pair-batch-0.generateContent"), anyMap()))
-					.thenAnswer(invocation -> batchClassifications(invocation.getArgument(0)));
+			when(gemini.callValidatedTextAPI(anyString(), anyString(),
+					org.mockito.ArgumentMatchers.eq("multi-source.semantic-pair-batch-0.generateContent"), anyMap(),
+					org.mockito.ArgumentMatchers.any()))
+					.thenAnswer(invocation -> invocation.<java.util.function.Function<String, ?>>getArgument(4)
+							.apply(batchClassifications(invocation.getArgument(0))));
 		}
 
 		private String batchPoints() throws Exception {
