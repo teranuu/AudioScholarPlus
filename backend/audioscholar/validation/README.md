@@ -1,6 +1,6 @@
 # Validation export and evaluation
 
-Grounded GO3 merging is a controlled-study option (`MULTI_SOURCE_GROUNDED_MERGE_ENABLED=true`).
+New GO3 jobs use grounded merging by default. Set `MULTI_SOURCE_GROUNDED_MERGE_ENABLED=false` to select the legacy pipeline for new jobs.
 Jobs record `pipelineVersion`; retries retain that version. New exports include
 `multiSourceGroupCoverage`, `multiSourceStageTimings`, claim quotations in `sourceKeyPoints`, and claim IDs on
 summary points and flashcards. A group records claim coverage, not a judgment for

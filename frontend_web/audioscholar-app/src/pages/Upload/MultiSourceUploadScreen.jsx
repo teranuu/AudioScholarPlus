@@ -200,11 +200,15 @@ const MergedSummaryScreen = ({ job }) => {
                 <div key={point.keyPointId} className="rounded-lg border border-gray-200 dark:border-gray-700 p-3">
                   <p className="text-sm text-gray-900 dark:text-white">{point.text}</p>
                   <p className="text-xs text-gray-600 dark:text-gray-300 mt-2">{labels.join(' · ')}
-                    {point.sourceStartTime && point.sourceEndTime ? ` · ${point.sourceStartTime}–${point.sourceEndTime}` : ' · Supporting interval unavailable'}
+                    {!point.claimEvidence?.length && point.sourceSegmentId && attributions.length > 0 &&
+                      attributions.every(item => item.attributionStatus !== 'UNRESOLVED') &&
+                      point.sourceStartTime && point.sourceEndTime && ` · ${point.sourceStartTime}–${point.sourceEndTime}`}
                   </p>
                   {point.claimEvidence?.map((evidence, index) => (
                     <blockquote key={`${evidence.segmentId}-${index}`} className="mt-2 border-l-2 pl-2 text-xs text-gray-600 dark:text-gray-300">
-                      {sourceName(evidence.sourceFileId)}: “{evidence.quote}”
+                      {sourceName(evidence.sourceFileId)}
+                      {evidence.pageNumber ? ` · Page ${evidence.pageNumber}`
+                        : evidence.startTime && evidence.endTime ? ` · ${evidence.startTime}–${evidence.endTime}` : ''}: “{evidence.quote}”
                     </blockquote>
                   ))}
                 </div>

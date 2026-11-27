@@ -118,8 +118,8 @@ class SemanticEvidenceServiceTest {
 		job.setSourceFiles(List.of(source("a", "A"), source("b", "B")));
 		when(firebase.queryCollection("transcriptSegments", "sourceFileId", "a")).thenReturn(List.of(Map.of("segmentId",
 				"sa", "sourceFileId", "a", "text", "Water boils at 100 C.", "startMs", 0L, "endMs", 1000L)));
-		when(firebase.queryCollection("transcriptSegments", "sourceFileId", "b")).thenReturn(List.of(Map.of("segmentId",
-				"sb", "sourceFileId", "b", "text", "Water boils at 100 C.", "startMs", 0L, "endMs", 1000L)));
+		when(firebase.queryCollection("transcriptSegments", "sourceFileId", "b")).thenReturn(List
+				.of(Map.of("segmentId", "sb", "sourceFileId", "b", "text", "Water boils at 100 C.", "pageNumber", 3)));
 		when(gemini.callSimpleTextAPI(anyString(), eq("grounded-1"),
 				eq("multi-source.grounded-claims-0.generateContent"))).thenReturn(
 						"{\"claims\":[{\"sourceFileId\":\"a\",\"segmentId\":\"sa\",\"quote\":\"Water boils at 100 C.\",\"text\":\"Boiling point is 100 C\"},{\"sourceFileId\":\"b\",\"segmentId\":\"sb\",\"quote\":\"Water boils at 100 C.\",\"text\":\"Boiling point is 100 C\"}]}");
@@ -133,6 +133,10 @@ class SemanticEvidenceServiceTest {
 						+ "\"],\"text\":\"Water boils at 100 C\"}]}");
 		SemanticEvidenceService.GroundedResult result = service.evaluateGrounded(job);
 		assertEquals(1, result.summary().getSummaryKeyPoints().size());
+		var evidence = result.summary().getSummaryKeyPoints().get(0).getClaimEvidence();
+		assertEquals("00:01", evidence.get(0).get("endTime"));
+		assertEquals("3", evidence.get(1).get("pageNumber"));
+		assertFalse(evidence.get(1).containsKey("startTime"));
 		assertEquals(2, result.attributions().size());
 		assertTrue(result.attributions().stream().allMatch(x -> "MULTI_SOURCE".equals(x.getAttributionStatus())));
 		verify(firebase).createEvidenceBatch(eq("multiSourceGroupCoverage"), anyMap());

@@ -29,6 +29,7 @@ class DocumentTextExtractionServiceTest {
 	void extractsPdfText() throws Exception {
 		Path file = tempDir.resolve("lecture.pdf");
 		try (PDDocument document = new PDDocument()) {
+			document.addPage(new PDPage());
 			PDPage page = new PDPage();
 			document.addPage(page);
 			try (PDPageContentStream content = new PDPageContentStream(document, page)) {
@@ -44,6 +45,10 @@ class DocumentTextExtractionServiceTest {
 		String text = service.extractText(file, "lecture.pdf", "application/pdf");
 
 		assertTrue(text.contains("Photosynthesis lecture notes"));
+		var pages = service.extractPdfPages(file);
+		org.junit.jupiter.api.Assertions.assertEquals(2, pages.size());
+		assertTrue(pages.get(0).isBlank());
+		assertTrue(pages.get(1).contains("Photosynthesis lecture notes"));
 	}
 
 	@Test

@@ -64,6 +64,28 @@ public class TimedTranscriptSegmentService {
 		return result;
 	}
 
+	public void persistPdfPages(SourceFile source, List<String> pages) {
+		Map<String, Map<String, Object>> pending = new LinkedHashMap<>();
+		for (int i = 0; i < pages.size(); i++) {
+			int passage = 0;
+			for (String text : pages.get(i).split("(?<=[.!?])\\s+|\\R+")) {
+				if (text.isBlank())
+					continue;
+				String id = ValidationEventService
+						.digest(source.getSourceFileId() + ":page:" + (i + 1) + ":" + passage++);
+				pending.put(id,
+						Map.of("segmentId", id, "sourceFileId", source.getSourceFileId(), "jobId", source.getJobId(),
+								"pageNumber", i + 1, "text", text.strip(), "algorithmVersion", "pdf-page-v1"));
+				if (pending.size() == 450) {
+					firebase.saveDataBatch("transcriptSegments", pending);
+					pending = new LinkedHashMap<>();
+				}
+			}
+		}
+		if (!pending.isEmpty())
+			firebase.saveDataBatch("transcriptSegments", pending);
+	}
+
 	private List<Map<String, Object>> persistTimed(SourceFile source, List<TimedWord> words) {
 		List<Map<String, Object>> result = new ArrayList<>();
 		Map<String, Map<String, Object>> pending = new LinkedHashMap<>();
