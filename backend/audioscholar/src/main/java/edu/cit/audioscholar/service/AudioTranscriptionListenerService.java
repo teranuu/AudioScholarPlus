@@ -10,6 +10,7 @@ import java.time.Instant;
 import java.util.Comparator;
 import java.util.EnumSet;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -68,6 +69,10 @@ public class AudioTranscriptionListenerService {
 	private final int recordingLookupMaxAttempts;
 	private final long recordingLookupDelayMs;
 	private final Map<String, ReentrantLock> metadataLocks = new ConcurrentHashMap<>();
+	@org.springframework.beans.factory.annotation.Autowired(required = false)
+	private TranscriptChunkRepository transcriptChunkRepository;
+	@org.springframework.beans.factory.annotation.Autowired(required = false)
+	private TranscriptClarityService transcriptClarityService;
 	@org.springframework.beans.factory.annotation.Autowired(required = false)
 	private ValidationEventService validationEvents;
 
@@ -211,12 +216,12 @@ public class AudioTranscriptionListenerService {
 							return;
 						}
 
-						log.info("[{}] Calling Gemini API for transcription... Original Filename: {}, ContentType: {}",
-								metadataId, originalFileName, metadata.getContentType());
+						log.info("[{}] Starting transcription. Original Filename: {}, ContentType: {}", metadataId,
+								originalFileName, metadata.getContentType());
 						long transcriptionStart = System.currentTimeMillis();
 						String transcript = transcriptionOrchestrator.transcribe(metadataId, tempFilePath,
 								chunkWorkDirectory);
-						log.info("[{}] Gemini transcription orchestration took {} ms", metadataId,
+						log.info("[{}] Transcription orchestration took {} ms", metadataId,
 								System.currentTimeMillis() - transcriptionStart);
 
 						metadata = requireMetadata(metadataId, message);
@@ -231,6 +236,17 @@ public class AudioTranscriptionListenerService {
 								metadataId);
 						Map<String, Object> updates = new HashMap<>();
 						updates.put("transcriptText", transcript);
+						if ("DEEPGRAM"
+								.equals(TranscriptionProviderSelection.stored(metadata.getTranscriptionProvider()))
+								&& transcriptChunkRepository != null) {
+							List<Map<String, Object>> segments = deepgramSegments(metadataId);
+							if (transcriptClarityService != null) {
+								segments.addAll(transcriptClarityService
+										.buildSegments(transcript, metadata.getQualityReport()).stream()
+										.map(edu.cit.audioscholar.model.TranscriptSegment::toMap).toList());
+							}
+							updates.put("transcriptSegments", segments);
+						}
 						updates.put("transcriptionComplete", true);
 						updates.put("status", ProcessingStatus.TRANSCRIPTION_COMPLETE.name());
 						updates.put("lastUpdated", Timestamp.now());
@@ -593,6 +609,44 @@ public class AudioTranscriptionListenerService {
 			log.error("[{}] CRITICAL: Failed to mark transcription as FAILED. Error: {}", metadataId,
 					updateFailure.getMessage(), updateFailure);
 		}
+	}
+
+	private List<Map<String, Object>> deepgramSegments(String metadataId) {
+		List<Map<String, Object>> words = new java.util.ArrayList<>();
+		transcriptChunkRepository.findAll(metadataId).stream()
+				.sorted(java.util.Comparator.comparingInt(edu.cit.audioscholar.model.TranscriptChunk::getIndex))
+				.forEach(chunk -> words.addAll(chunk.getTimedWords()));
+		List<Map<String, Object>> segments = new java.util.ArrayList<>();
+		long previousEnd = -1;
+		List<Map<String, Object>> passage = new java.util.ArrayList<>();
+		for (Map<String, Object> word : words) {
+			long start = ((Number) word.get("startMs")).longValue();
+			long end = ((Number) word.get("endMs")).longValue();
+			if (start < previousEnd)
+				continue;
+			passage.add(word);
+			previousEnd = end;
+			if (passage.size() == 12) {
+				segments.add(timedSegment(passage));
+				passage = new java.util.ArrayList<>();
+			}
+		}
+		if (!passage.isEmpty())
+			segments.add(timedSegment(passage));
+		return segments;
+	}
+
+	private Map<String, Object> timedSegment(List<Map<String, Object>> words) {
+		long start = ((Number) words.get(0).get("startMs")).longValue() / 1000;
+		long end = ((Number) words.get(words.size() - 1).get("endMs")).longValue() / 1000;
+		String text = words.stream().map(word -> (String) word.get("text"))
+				.collect(java.util.stream.Collectors.joining(" "));
+		edu.cit.audioscholar.model.TranscriptSegment segment = new edu.cit.audioscholar.model.TranscriptSegment();
+		segment.setStartTime(String.format("%02d:%02d", start / 60, start % 60));
+		segment.setEndTime(String.format("%02d:%02d", end / 60, end % 60));
+		segment.setText(text);
+		segment.setTimingBasis("DEEPGRAM_WORDS");
+		return segment.toMap();
 	}
 
 	private String transcriptionFailureReason(Throwable failure, @Nullable GeminiRateLimitException rateLimit) {

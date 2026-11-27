@@ -1,6 +1,7 @@
 package edu.cit.audioscholar.model;
 
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 import com.google.cloud.Timestamp;
@@ -14,6 +15,13 @@ public class TranscriptChunk {
 	private int attempts;
 	private String text;
 	private String provider;
+	private List<Map<String, Object>> timedWords = List.of();
+	public List<Map<String, Object>> getTimedWords() {
+		return timedWords;
+	}
+	public void setTimedWords(List<Map<String, Object>> value) {
+		timedWords = value;
+	}
 	private String error;
 	private Timestamp updatedAt;
 
@@ -27,6 +35,7 @@ public class TranscriptChunk {
 		map.put("attempts", attempts);
 		map.put("text", text);
 		map.put("provider", provider);
+		map.put("timedWords", timedWords);
 		map.put("error", error);
 		map.put("updatedAt", updatedAt != null ? updatedAt : Timestamp.now());
 		return map;
@@ -42,6 +51,10 @@ public class TranscriptChunk {
 		chunk.attempts = ((Number) map.getOrDefault("attempts", 0)).intValue();
 		chunk.text = (String) map.get("text");
 		chunk.provider = (String) map.get("provider");
+		if (map.get("timedWords") instanceof List<?> words) {
+			chunk.timedWords = words.stream().filter(Map.class::isInstance).map(word -> (Map<String, Object>) word)
+					.toList();
+		}
 		chunk.error = (String) map.get("error");
 		chunk.updatedAt = (Timestamp) map.get("updatedAt");
 		return chunk;

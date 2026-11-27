@@ -39,6 +39,8 @@ import edu.cit.audioscholar.model.ProcessingStatus;
 
 @Service
 public class AudioProcessingService {
+	@org.springframework.beans.factory.annotation.Autowired(required = false)
+	private TranscriptionProviderSelection transcriptionSelection;
 
 	private static final Logger log = LoggerFactory.getLogger(AudioProcessingService.class);
 	private static final String CACHE_METADATA_BY_ID = "audioMetadataById";
@@ -139,8 +141,9 @@ public class AudioProcessingService {
 			}
 			tempAudioPath = saveTemporaryFile(audioFile, "audio");
 			log.info("Audio file saved temporarily to: {}", tempAudioPath.toAbsolutePath());
-			AudioProcessingGuardrailService.GuardrailResult audioGuardrail = guardrailService
-					.validateAudioFile(tempAudioPath, audioFile.getOriginalFilename());
+			AudioProcessingGuardrailService.GuardrailResult audioGuardrail = guardrailService.validateAudioFile(
+					tempAudioPath, audioFile.getOriginalFilename(),
+					transcriptionSelection == null ? "GEMINI" : transcriptionSelection.selected());
 
 			if (powerpointFile != null) {
 				tempPptxPath = saveTemporaryFile(powerpointFile, "pptx");
@@ -158,6 +161,8 @@ public class AudioProcessingService {
 			initialMetadata.setStatus(ProcessingStatus.UPLOAD_PENDING);
 			initialMetadata.setOutputType(selectedOutputType.name());
 			initialMetadata.setClientSource(ValidationEventService.clientSource(clientHeader));
+			initialMetadata.setTranscriptionProvider(
+					transcriptionSelection == null ? "GEMINI" : transcriptionSelection.selected());
 			initialMetadata.setTranscriptionComplete(false);
 			initialMetadata.setPdfConversionComplete(false);
 			initialMetadata.setRecordingId(metadataId);

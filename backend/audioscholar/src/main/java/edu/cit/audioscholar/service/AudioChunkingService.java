@@ -53,10 +53,15 @@ public class AudioChunkingService {
 	}
 
 	public List<AudioChunk> prepareChunks(Path source, Path workDirectory) throws IOException {
+		return prepareChunks(source, workDirectory, targetDuration, minDuration, maxDuration);
+	}
+
+	public List<AudioChunk> prepareChunks(Path source, Path workDirectory, Duration target, Duration minimum,
+			Duration maximum) throws IOException {
 		Files.createDirectories(workDirectory);
 		long durationMs = probeDurationMs(source);
 		List<Long> silenceEnds = detectSilenceEnds(source);
-		List<Boundary> boundaries = planBoundaries(durationMs, silenceEnds);
+		List<Boundary> boundaries = planBoundaries(durationMs, silenceEnds, target, minimum, maximum);
 		List<AudioChunk> chunks = new ArrayList<>();
 		long previousEnd = 0;
 		for (int index = 0; index < boundaries.size(); index++) {
@@ -94,7 +99,8 @@ public class AudioChunkingService {
 		return ends;
 	}
 
-	private List<Boundary> planBoundaries(long durationMs, List<Long> silenceEnds) {
+	private List<Boundary> planBoundaries(long durationMs, List<Long> silenceEnds, Duration targetDuration,
+			Duration minDuration, Duration maxDuration) {
 		List<Boundary> boundaries = new ArrayList<>();
 		long current = 0;
 		while (durationMs - current > maxDuration.toMillis()) {

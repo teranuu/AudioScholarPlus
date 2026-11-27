@@ -29,6 +29,13 @@ public class AudioMetadata {
 	private String summaryId;
 	private String outputType;
 	private String clientSource = "UNKNOWN";
+	private String transcriptionProvider;
+	public String getTranscriptionProvider() {
+		return transcriptionProvider;
+	}
+	public void setTranscriptionProvider(String value) {
+		transcriptionProvider = value;
+	}
 	private boolean measurementIncomplete;
 	private QualityReport qualityReport;
 	private String transcriptText;
@@ -557,6 +564,7 @@ public class AudioMetadata {
 		if (outputType != null)
 			map.put("outputType", outputType);
 		map.put("clientSource", clientSource);
+		map.put("transcriptionProvider", transcriptionProvider);
 		map.put("measurementIncomplete", measurementIncomplete);
 		if (qualityReport != null)
 			map.put("qualityReport", qualityReport.toMap());
@@ -662,6 +670,7 @@ public class AudioMetadata {
 		meta.setSummaryId((String) map.get("summaryId"));
 		meta.setOutputType((String) map.get("outputType"));
 		meta.setClientSource((String) map.getOrDefault("clientSource", "UNKNOWN"));
+		meta.setTranscriptionProvider((String) map.get("transcriptionProvider"));
 		meta.setMeasurementIncomplete(Boolean.TRUE.equals(map.get("measurementIncomplete")));
 		Object qualityReportObj = map.get("qualityReport");
 		if (qualityReportObj instanceof Map) {

@@ -17,6 +17,12 @@ public class TimedTranscriptSegmentService {
 	}
 
 	public List<Map<String, Object>> persist(SourceFile source) {
+		return persist(source, List.of());
+	}
+
+	public List<Map<String, Object>> persist(SourceFile source, List<TimedWord> words) {
+		if (!words.isEmpty())
+			return persistTimed(source, words);
 		String transcript = source.getTranscriptText() == null ? "" : source.getTranscriptText().trim();
 		if (transcript.isBlank())
 			return List.of();
@@ -55,6 +61,35 @@ public class TimedTranscriptSegmentService {
 			}
 		}
 		firebase.saveDataBatch("transcriptSegments", pending);
+		return result;
+	}
+
+	private List<Map<String, Object>> persistTimed(SourceFile source, List<TimedWord> words) {
+		List<Map<String, Object>> result = new ArrayList<>();
+		Map<String, Map<String, Object>> pending = new LinkedHashMap<>();
+		for (int index = 0; index < words.size(); index += 12) {
+			List<TimedWord> passage = words.subList(index, Math.min(index + 12, words.size()));
+			String text = passage.stream().map(TimedWord::text).reduce((a, b) -> a + " " + b).orElse("");
+			String id = ValidationEventService.digest(source.getSourceFileId() + ":" + index + ":" + text);
+			Map<String, Object> row = new LinkedHashMap<>();
+			row.put("segmentId", id);
+			row.put("jobId", source.getJobId());
+			row.put("sourceFileId", source.getSourceFileId());
+			row.put("startMs", passage.get(0).startMs());
+			row.put("endMs", passage.get(passage.size() - 1).endMs());
+			row.put("contentHash", ValidationEventService.digest(text));
+			row.put("textArtifactRef", "transcriptSegments/" + id);
+			row.put("text", text);
+			row.put("algorithmVersion", "deepgram-word-timing-v1");
+			pending.put(id, row);
+			result.add(row);
+			if (pending.size() == 450) {
+				firebase.saveDataBatch("transcriptSegments", pending);
+				pending = new LinkedHashMap<>();
+			}
+		}
+		if (!pending.isEmpty())
+			firebase.saveDataBatch("transcriptSegments", pending);
 		return result;
 	}
 }
