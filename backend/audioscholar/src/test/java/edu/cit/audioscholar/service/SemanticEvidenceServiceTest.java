@@ -70,8 +70,12 @@ class SemanticEvidenceServiceTest {
 		}).when(firebase).saveData(eq("multiSourceStageCheckpoints"), anyString(), anyMap());
 		int[] requests = {0};
 		when(gemini.callSimpleTextAPI(anyString(), eq("many-pairs"),
-				eq("multi-source.semantic-pair-batch.generateContent"), anyMap())).thenAnswer(call -> {
-					requests[0]++;
+				org.mockito.ArgumentMatchers.startsWith("multi-source.semantic-pair-batch-"), anyMap()))
+				.thenAnswer(call -> {
+					int request = requests[0]++;
+					int expectedBatch = request < 3 ? request : request - 1;
+					assertEquals("multi-source.semantic-pair-batch-" + expectedBatch + ".generateContent",
+							(String) call.getArgument(2));
 					if (requests[0] == 3)
 						throw new IllegalStateException("Interrupted after two batches");
 					String prompt = call.getArgument(0);
@@ -98,7 +102,7 @@ class SemanticEvidenceServiceTest {
 		assertEquals(44, attributions.size());
 		assertFalse(job.isMeasurementIncomplete());
 		verify(gemini, times(8)).callSimpleTextAPI(anyString(), eq("many-pairs"),
-				eq("multi-source.semantic-pair-batch.generateContent"), anyMap());
+				org.mockito.ArgumentMatchers.startsWith("multi-source.semantic-pair-batch-"), anyMap());
 	}
 	@Test
 	void groundedMergeRequiresEveryClaimAndPreservesBothContributors() throws Exception {
@@ -184,8 +188,8 @@ class SemanticEvidenceServiceTest {
 				anyMap()))
 				.thenReturn("{\"sources\":[{\"sourceFileId\":\"source-a\",\"keyPoints\":[\"claim A\"]},"
 						+ "{\"sourceFileId\":\"source-b\",\"keyPoints\":[\"claim B\"]}]}");
-		when(gemini.callSimpleTextAPI(anyString(), eq("job-1"), eq("multi-source.semantic-pair-batch.generateContent"),
-				anyMap())).thenReturn("{\"pairs\":[]}");
+		when(gemini.callSimpleTextAPI(anyString(), eq("job-1"),
+				eq("multi-source.semantic-pair-batch-0.generateContent"), anyMap())).thenReturn("{\"pairs\":[]}");
 		when(firebase.queryCollection(eq("transcriptSegments"), eq("sourceFileId"), anyString())).thenReturn(List.of());
 
 		IllegalStateException failure = assertThrows(IllegalStateException.class,
