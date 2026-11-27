@@ -54,6 +54,10 @@ public class AudioProcessingGuardrailService {
 	}
 
 	public GuardrailResult validateAudioFile(Path path, String displayName) {
+		return validateAudioFile(path, displayName, "GEMINI");
+	}
+
+	public GuardrailResult validateAudioFile(Path path, String displayName, String provider) {
 		try {
 			long size = Files.size(path);
 			validateFileSize(size, displayName);
@@ -64,7 +68,8 @@ public class AudioProcessingGuardrailService {
 				throw new ProcessingGuardrailException("Audio duration exceeds the maximum allowed limit of "
 						+ maxAudioDuration.toMinutes() + " minutes.");
 			}
-			if (estimatedTokens > maxAudioInputTokens) {
+			if (!"DEEPGRAM".equals(TranscriptionProviderSelection.stored(provider))
+					&& estimatedTokens > maxAudioInputTokens) {
 				throw new ProcessingGuardrailException(
 						"Estimated Gemini audio input exceeds the maximum allowed token budget.");
 			}
@@ -101,13 +106,18 @@ public class AudioProcessingGuardrailService {
 	}
 
 	public void validateMultiSourceAggregate(List<GuardrailResult> mediaResults) {
+		validateMultiSourceAggregate(mediaResults, "GEMINI");
+	}
+
+	public void validateMultiSourceAggregate(List<GuardrailResult> mediaResults, String provider) {
 		long totalDuration = mediaResults.stream().mapToLong(GuardrailResult::durationSeconds).sum();
 		long totalTokens = mediaResults.stream().mapToLong(GuardrailResult::estimatedAudioTokens).sum();
 		if (totalDuration > maxMultiSourceTotalDuration.toSeconds()) {
 			throw new ProcessingGuardrailException("Combined media duration exceeds the maximum allowed limit of "
 					+ maxMultiSourceTotalDuration.toMinutes() + " minutes.");
 		}
-		if (totalTokens > maxMultiSourceTotalAudioTokens) {
+		if (!"DEEPGRAM".equals(TranscriptionProviderSelection.stored(provider))
+				&& totalTokens > maxMultiSourceTotalAudioTokens) {
 			throw new ProcessingGuardrailException(
 					"Combined media input exceeds the maximum allowed Gemini token budget.");
 		}

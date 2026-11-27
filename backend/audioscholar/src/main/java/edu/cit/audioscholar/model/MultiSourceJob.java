@@ -49,6 +49,13 @@ public class MultiSourceJob {
 	private String semanticEnrichmentStatus;
 	private String semanticEnrichmentFailure;
 	private String pipelineVersion;
+	private String transcriptionProvider;
+	public String getTranscriptionProvider() {
+		return transcriptionProvider;
+	}
+	public void setTranscriptionProvider(String value) {
+		transcriptionProvider = value;
+	}
 	public String getPipelineVersion() {
 		return pipelineVersion;
 	}
@@ -342,6 +349,7 @@ public class MultiSourceJob {
 		map.put("semanticEnrichmentStatus", semanticEnrichmentStatus);
 		map.put("semanticEnrichmentFailure", semanticEnrichmentFailure);
 		map.put("pipelineVersion", pipelineVersion);
+		map.put("transcriptionProvider", transcriptionProvider);
 		return map;
 	}
 }

@@ -50,6 +50,12 @@ import edu.cit.audioscholar.model.Summary;
 
 @Service
 public class MultiSourceJobService {
+	@org.springframework.beans.factory.annotation.Autowired(required = false)
+	private TranscriptionProviderSelection transcriptionSelection;
+	@org.springframework.beans.factory.annotation.Autowired(required = false)
+	private SelectedTranscriptionProvider selectedTranscriptionProvider;
+	@org.springframework.beans.factory.annotation.Autowired(required = false)
+	private AudioChunkingService audioChunkingService;
 	private static final Logger log = LoggerFactory.getLogger(MultiSourceJobService.class);
 	private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
 	private static final Set<String> ALLOWED_MEDIA_TYPES = Set.of("audio/mpeg", "audio/mp3", "audio/wav", "audio/x-wav",
@@ -171,7 +177,10 @@ public class MultiSourceJobService {
 		job.setSemanticEnrichmentStatus("PENDING");
 		job.setSourceCount(normalizedMediaFiles.size() + normalizedDocumentFiles.size());
 		job.setPipelineVersion(groundedMergeEnabled ? "grounded-merge-v1" : "semantic-clustering-batch-v2");
-		int estimatedGeminiRequests = normalizedMediaFiles.size() + 3;
+		job.setTranscriptionProvider(transcriptionSelection == null ? "GEMINI" : transcriptionSelection.selected());
+		int estimatedGeminiRequests = "DEEPGRAM".equals(job.getTranscriptionProvider())
+				? 3
+				: normalizedMediaFiles.size() + 3;
 		job.setEstimatedGeminiRequests(estimatedGeminiRequests);
 		job.setClientSource(ValidationEventService.clientSource(clientHeader));
 		job.setAcceptedAt(new Date());
@@ -196,7 +205,8 @@ public class MultiSourceJobService {
 
 				AudioProcessingGuardrailService.GuardrailResult guardrail = null;
 				if (SourceKind.MEDIA == sourceKind) {
-					guardrail = guardrailService.validateAudioFile(tempFile, file.getOriginalFilename());
+					guardrail = guardrailService.validateAudioFile(tempFile, file.getOriginalFilename(),
+							job.getTranscriptionProvider());
 				} else if ("pdf".equalsIgnoreCase(extensionOf(file))
 						|| "application/pdf".equalsIgnoreCase(file.getContentType())) {
 					// Reject scanned or unreadable PDFs before storing an admitted source.
@@ -223,7 +233,7 @@ public class MultiSourceJobService {
 				event(job, "SOURCE_UPLOADED", List.of(9), sourceFile.getSourceFileId(), Map.of("jobId", job.getJobId(),
 						"sourceFileId", sourceFile.getSourceFileId(), "sourceKind", sourceKind.name()));
 			}
-			guardrailService.validateMultiSourceAggregate(mediaGuardrails);
+			guardrailService.validateMultiSourceAggregate(mediaGuardrails, job.getTranscriptionProvider());
 			event(job, "BATCH_VALIDATED", List.of(9), "initial", Map.of("sourceCount", job.getSourceCount()));
 			event(job, "JOB_ACCEPTED", List.of(2, 9), "initial", Map.of("jobId", job.getJobId()));
 			event(job, "ALL_SOURCES_UPLOADED", List.of(9), "initial", Map.of("sourceCount", job.getSourceCount()));
@@ -358,14 +368,15 @@ public class MultiSourceJobService {
 					if (!saveWorkerProgress(job))
 						return;
 				}
-				String transcript = kind == SourceKind.MEDIA
-						? geminiService.callGeminiTranscriptionAPIWithFallback(local, source.getFileName(), jobId)
-						: extractDocumentText(local, source);
+				SourceTranscription transcription = kind == SourceKind.MEDIA
+						? transcribeSource(local, source, job)
+						: new SourceTranscription(extractDocumentText(local, source), List.of());
+				String transcript = transcription.text();
 				rejectGeminiErrorTranscript(transcript);
 				guardrailService.validateSummaryInput(transcript, 0);
 				source.setTranscriptText(transcript);
 				sourceTranscriptService.saveTranscript(jobId, source);
-				timedSegments.persist(source);
+				timedSegments.persist(source, transcription.words());
 				// completedAt is the durable checkpoint: all derived transcript records must
 				// exist before a later attempt is allowed to skip this source.
 				source.setTranscriptionCompletedAt(new Date());
@@ -835,6 +846,40 @@ public class MultiSourceJobService {
 			job.setMeasurementIncomplete(true);
 	}
 
+	private record SourceTranscription(String text, List<TimedWord> words) {
+	}
+
+	private SourceTranscription transcribeSource(Path local, SourceFile source, MultiSourceJob job) throws IOException {
+		if (!"DEEPGRAM".equals(TranscriptionProviderSelection.stored(job.getTranscriptionProvider()))) {
+			return new SourceTranscription(
+					geminiService.callGeminiTranscriptionAPIWithFallback(local, source.getFileName(), job.getJobId()),
+					List.of());
+		}
+		Path work = tempDir.resolve(job.getJobId() + "_" + source.getSourceFileId() + "_chunks");
+		List<edu.cit.audioscholar.model.AudioChunk> chunks = audioChunkingService.prepareChunks(local, work,
+				Duration.ofMinutes(8), Duration.ofMinutes(6), Duration.ofMinutes(9));
+		StringBuilder transcript = new StringBuilder();
+		List<TimedWord> words = new ArrayList<>();
+		for (edu.cit.audioscholar.model.AudioChunk chunk : chunks) {
+			DeepgramTranscriptionProvider.Result result = selectedTranscriptionProvider
+					.transcribeDeepgram(chunk.path());
+			if (!transcript.isEmpty())
+				transcript.append(' ');
+			transcript.append(result.text());
+			for (TimedWord word : result.words()) {
+				long start = chunk.startMs() + word.startMs();
+				long end = chunk.startMs() + word.endMs();
+				if (words.isEmpty() || start >= words.get(words.size() - 1).endMs()) {
+					words.add(new TimedWord(word.text(), start, end));
+				}
+			}
+		}
+		String text = words.isEmpty()
+				? transcript.toString()
+				: words.stream().map(TimedWord::text).collect(java.util.stream.Collectors.joining(" "));
+		return new SourceTranscription(text, words);
+	}
+
 	private MultiSourceJob hydrateJob(Map<String, Object> row) {
 		if (row == null)
 			throw new IllegalArgumentException("Multi-source job not found");
@@ -847,6 +892,7 @@ public class MultiSourceJobService {
 		job.setStatus((String) row.get("status"));
 		job.setFailureReason((String) row.get("failureReason"));
 		job.setClientSource((String) row.getOrDefault("clientSource", "UNKNOWN"));
+		job.setTranscriptionProvider((String) row.get("transcriptionProvider"));
 		job.setSourceCount(row.get("sourceCount") instanceof Number n ? n.intValue() : 0);
 		job.setMeasurementIncomplete(Boolean.TRUE.equals(row.get("measurementIncomplete")));
 		job.setProcessingAttempts(row.get("processingAttempts") instanceof Number n ? n.intValue() : 0);

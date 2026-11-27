@@ -101,7 +101,8 @@ public class TranscriptClarityService {
 	}
 
 	public String annotateTranscript(String transcriptText, List<TranscriptSegment> segments) {
-		if (segments == null || segments.isEmpty()) {
+		if (segments == null
+				|| segments.stream().noneMatch(segment -> StringUtils.hasText(segment.getClarityLabel()))) {
 			return transcriptText;
 		}
 		StringBuilder builder = new StringBuilder();
@@ -109,6 +110,8 @@ public class TranscriptClarityService {
 		builder.append("Use these labels when creating the summary. Preserve clear material normally, but qualify ")
 				.append("any claim that comes from unclear or garbled ranges.\n");
 		for (TranscriptSegment segment : segments) {
+			if (!StringUtils.hasText(segment.getClarityLabel()))
+				continue;
 			builder.append("[").append(segment.getStartTime()).append("-").append(segment.getEndTime()).append("] ");
 			if (StringUtils.hasText(segment.getClarityLabel())) {
 				builder.append(segment.getClarityLabel()).append(" ");
