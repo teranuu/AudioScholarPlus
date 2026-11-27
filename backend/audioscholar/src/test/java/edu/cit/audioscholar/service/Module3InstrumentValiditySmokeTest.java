@@ -164,7 +164,7 @@ class Module3InstrumentValiditySmokeTest {
 		org.mockito.Mockito.verify(harness.gemini, org.mockito.Mockito.times(1)).callSimpleTextAPI(anyString(),
 				anyString(), org.mockito.ArgumentMatchers.eq("multi-source.key-point-batch.generateContent"), anyMap());
 		org.mockito.Mockito.verify(harness.gemini, org.mockito.Mockito.times(1)).callSimpleTextAPI(anyString(),
-				anyString(), org.mockito.ArgumentMatchers.eq("multi-source.semantic-pair-batch.generateContent"),
+				anyString(), org.mockito.ArgumentMatchers.eq("multi-source.semantic-pair-batch-0.generateContent"),
 				anyMap());
 
 		JsonNode manifest = harness.exportManifest();
@@ -388,7 +388,7 @@ class Module3InstrumentValiditySmokeTest {
 					org.mockito.ArgumentMatchers.eq("multi-source.key-point-batch.generateContent"), anyMap()))
 					.thenReturn(batchPoints());
 			when(gemini.callSimpleTextAPI(anyString(), anyString(),
-					org.mockito.ArgumentMatchers.eq("multi-source.semantic-pair-batch.generateContent"), anyMap()))
+					org.mockito.ArgumentMatchers.eq("multi-source.semantic-pair-batch-0.generateContent"), anyMap()))
 					.thenAnswer(invocation -> batchClassifications(invocation.getArgument(0)));
 		}
 

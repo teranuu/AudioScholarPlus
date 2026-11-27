@@ -746,7 +746,7 @@ public class SemanticEvidenceService {
 					Return every pairId exactly once. INPUT_PAIRS=%s
 					""".formatted(json.writeValueAsString(pairs));
 			JsonNode root = parse(gemini.callSimpleTextAPI(prompt, job.getJobId(),
-					"multi-source.semantic-pair-batch.generateContent", PAIR_SCHEMA));
+					"multi-source.semantic-pair-batch-" + (start / PAIR_BATCH_SIZE) + ".generateContent", PAIR_SCHEMA));
 			if (root.has("error") || !root.path("pairs").isArray())
 				throw new IllegalStateException("Batched semantic classification returned invalid JSON");
 			Set<String> batchIds = batch.stream().map(PairCandidate::pairId)
