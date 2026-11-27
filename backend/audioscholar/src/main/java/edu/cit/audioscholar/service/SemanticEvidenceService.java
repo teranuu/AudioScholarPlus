@@ -271,9 +271,12 @@ public class SemanticEvidenceService {
 	public GroundedResult evaluateGrounded(MultiSourceJob job) throws Exception {
 		long started = System.nanoTime();
 		Map<String, Map<String, Object>> segments = new LinkedHashMap<>();
+		Set<String> documents = new HashSet<>();
 		Map<String, String> sourceLabels = new HashMap<>();
 		List<Map<String, Object>> inputs = new ArrayList<>();
 		for (SourceFile source : job.getSourceFiles()) {
+			if ("DOCUMENT".equals(source.getSourceKind()))
+				documents.add(source.getSourceFileId());
 			sourceLabels.put(source.getSourceFileId(), source.getSourceLabel());
 			List<Map<String, Object>> rows = firebase.queryCollection("transcriptSegments", "sourceFileId",
 					source.getSourceFileId());
@@ -308,7 +311,8 @@ public class SemanticEvidenceService {
 		if (!current.isEmpty())
 			partitions.add(current);
 		int mediaCount = (int) job.getSourceFiles().stream().filter(s -> "MEDIA".equals(s.getSourceKind())).count();
-		job.setEstimatedGeminiRequests(mediaCount + partitions.size() + 2);
+		job.setEstimatedGeminiRequests(
+				("DEEPGRAM".equals(job.getTranscriptionProvider()) ? 0 : mediaCount) + partitions.size() + 2);
 		Map<String, Map<String, Object>> claims = new LinkedHashMap<>();
 		int repairsRemaining = 1;
 		for (int index = 0; index < partitions.size(); index++) {
@@ -427,11 +431,23 @@ public class SemanticEvidenceService {
 			point.setSourceFileId((String) first.get("sourceFileId"));
 			point.setSourceSegmentId((String) first.get("segmentId"));
 			point.setClaimIds(ids);
-			point.setClaimEvidence(ids.stream()
-					.map(id -> Map.of("sourceFileId", (String) claims.get(id).get("sourceFileId"), "segmentId",
-							(String) claims.get(id).get("segmentId"), "quote", (String) claims.get(id).get("quote")))
-					.toList());
-			if (segment.get("startMs") instanceof Number start && segment.get("endMs") instanceof Number end) {
+			point.setClaimEvidence(ids.stream().map(id -> {
+				Map<String, Object> claim = claims.get(id);
+				Map<String, Object> passage = segments.get(claim.get("segmentId"));
+				Map<String, String> evidence = new LinkedHashMap<>();
+				for (String field : List.of("sourceFileId", "segmentId", "quote"))
+					evidence.put(field, (String) claim.get(field));
+				if (passage.get("pageNumber") instanceof Number page)
+					evidence.put("pageNumber", page.toString());
+				if (!documents.contains(claim.get("sourceFileId")) && passage.get("startMs") instanceof Number start
+						&& passage.get("endMs") instanceof Number end) {
+					evidence.put("startTime", time(start.longValue()));
+					evidence.put("endTime", time(end.longValue()));
+				}
+				return evidence;
+			}).toList());
+			if (!documents.contains(first.get("sourceFileId")) && segment.get("startMs") instanceof Number start
+					&& segment.get("endMs") instanceof Number end) {
 				point.setSourceStartTime(time(start.longValue()));
 				point.setSourceEndTime(time(end.longValue()));
 			}

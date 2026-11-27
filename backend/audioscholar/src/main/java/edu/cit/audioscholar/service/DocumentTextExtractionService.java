@@ -32,6 +32,19 @@ public class DocumentTextExtractionService {
 		return text.trim();
 	}
 
+	public java.util.List<String> extractPdfPages(Path path) throws IOException {
+		try (PDDocument document = Loader.loadPDF(path.toFile())) {
+			var pages = new java.util.ArrayList<String>();
+			var stripper = new PDFTextStripper();
+			for (int page = 1; page <= document.getNumberOfPages(); page++) {
+				stripper.setStartPage(page);
+				stripper.setEndPage(page);
+				pages.add(stripper.getText(document).strip());
+			}
+			return pages;
+		}
+	}
+
 	private String extractPdf(Path filePath) throws IOException {
 		try (PDDocument document = Loader.loadPDF(filePath.toFile())) {
 			return new PDFTextStripper().getText(document);

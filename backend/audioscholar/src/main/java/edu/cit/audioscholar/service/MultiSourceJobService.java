@@ -89,7 +89,7 @@ public class MultiSourceJobService {
 	private final Duration processingLeaseDuration;
 	private final Duration contentionRetryDelay;
 	private final String workerIdentity;
-	@Value("${multi-source.grounded-merge.enabled:false}")
+	@Value("${multi-source.grounded-merge.enabled:true}")
 	private boolean groundedMergeEnabled;
 
 	public MultiSourceJobService(GeminiService geminiService, QualityReportService qualityReportService,
@@ -368,15 +368,24 @@ public class MultiSourceJobService {
 					if (!saveWorkerProgress(job))
 						return;
 				}
+				boolean groundedPdf = kind == SourceKind.DOCUMENT
+						&& "grounded-merge-v1".equals(job.getPipelineVersion())
+						&& ("application/pdf".equalsIgnoreCase(source.getContentType())
+								|| source.getFileName().toLowerCase(java.util.Locale.ROOT).endsWith(".pdf"));
+				List<String> pages = groundedPdf ? documentTextExtractionService.extractPdfPages(local) : List.of();
 				SourceTranscription transcription = kind == SourceKind.MEDIA
 						? transcribeSource(local, source, job)
-						: new SourceTranscription(extractDocumentText(local, source), List.of());
+						: new SourceTranscription(
+								groundedPdf ? String.join("\n", pages) : extractDocumentText(local, source), List.of());
 				String transcript = transcription.text();
 				rejectGeminiErrorTranscript(transcript);
 				guardrailService.validateSummaryInput(transcript, 0);
 				source.setTranscriptText(transcript);
 				sourceTranscriptService.saveTranscript(jobId, source);
-				timedSegments.persist(source, transcription.words());
+				if (groundedPdf)
+					timedSegments.persistPdfPages(source, pages);
+				else
+					timedSegments.persist(source, transcription.words());
 				// completedAt is the durable checkpoint: all derived transcript records must
 				// exist before a later attempt is allowed to skip this source.
 				source.setTranscriptionCompletedAt(new Date());
