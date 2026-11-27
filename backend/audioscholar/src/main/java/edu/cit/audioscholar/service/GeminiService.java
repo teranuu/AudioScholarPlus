@@ -1240,6 +1240,12 @@ public class GeminiService {
 
 	public String callSimpleTextAPI(String promptText, String contextId, String operation,
 			Map<String, Object> responseSchema) {
+		return callValidatedTextAPI(promptText, contextId, operation, responseSchema,
+				java.util.function.Function.identity());
+	}
+
+	public <T> T callValidatedTextAPI(String promptText, String contextId, String operation,
+			Map<String, Object> responseSchema, java.util.function.Function<String, T> validate) {
 		HttpHeaders headers = new HttpHeaders();
 		headers.setContentType(MediaType.APPLICATION_JSON);
 
@@ -1289,7 +1295,7 @@ public class GeminiService {
 						throw new IllegalStateException("Gemini returned an empty multi-source semantic response");
 					long parseStarted = System.nanoTime();
 					try {
-						return extractTextFromStandardResponse(responseBody);
+						return validate.apply(extractTextFromStandardResponse(responseBody));
 					} finally {
 						log.info("Multi-source Gemini response parsed operation={} parseElapsedMs={}", operation,
 								java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - parseStarted));
@@ -1304,6 +1310,11 @@ public class GeminiService {
 			}, rotationMaxCycles);
 		}
 
+		return validate.apply(callStandaloneTextAPI(promptText, contextId, operation, requestEntity));
+	}
+
+	private String callStandaloneTextAPI(String promptText, String contextId, String operation,
+			HttpEntity<Map<String, Object>> requestEntity) {
 		int maxAttempts = MAX_RETRIES;
 		for (int attempt = 1; attempt <= maxAttempts; attempt++) {
 			String currentKey = keyRotationManager.getKey(KeyProvider.GEMINI);
@@ -1353,9 +1364,7 @@ public class GeminiService {
 			} catch (HttpClientErrorException e) {
 				int statusCode = e.getStatusCode().value();
 				if (statusCode == 429) {
-					GeminiBudgetExceededException quota = providerRateLimit(TRANSCRIPTION_MODEL_NAME, currentKey, e);
-					if (multiSourceOperation)
-						throw quota;
+					providerRateLimit(TRANSCRIPTION_MODEL_NAME, currentKey, e);
 				} else if (statusCode == 403)
 					keyRotationManager.reportError(KeyProvider.GEMINI, currentKey, statusCode);
 				log.error("Gemini Simple Text API client error: status={}", e.getStatusCode(), e);

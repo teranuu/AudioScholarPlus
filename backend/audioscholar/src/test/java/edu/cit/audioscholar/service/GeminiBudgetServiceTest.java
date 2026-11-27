@@ -141,6 +141,17 @@ class GeminiBudgetServiceTest {
 				.isInstanceOf(GeminiStageRequestLimitException.class);
 	}
 
+	@Test
+	void exhaustedSemanticBatchCanUseAnotherModel() {
+		GeminiBudgetService service = service(20);
+		String operation = "multi-source.semantic-pair-batch-3.generateContent";
+		service.reserveModel("gemini-a", operation, 100, "job-1");
+		service.reserveModel("gemini-a", operation, 100, "job-1");
+		assertThatThrownBy(() -> service.reserveModel("gemini-a", operation, 100, "job-1"))
+				.isInstanceOf(GeminiStageRequestLimitException.class);
+		service.reserveModel("gemini-b", operation, 100, "job-1");
+	}
+
 	private GeminiBudgetService service(long projectRpd) {
 		return new GeminiBudgetService(firestore, true, 100, 1_000_000, projectRpd, 0, 0, 2, "budgets",
 				"America/Los_Angeles");
