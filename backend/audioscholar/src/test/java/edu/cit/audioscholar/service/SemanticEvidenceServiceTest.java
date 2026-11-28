@@ -32,6 +32,51 @@ import edu.cit.audioscholar.model.SourceFile;
 import edu.cit.audioscholar.model.Summary;
 
 class SemanticEvidenceServiceTest {
+	private GeminiService groundedGemini() {
+		return mock(GeminiService.class, call -> {
+			if (call.getMethod().getName().equals("callValidatedTextAPI")
+					&& String.valueOf((Object) call.getArgument(2)).startsWith("multi-source.grounded-")) {
+				var rotation = new GeminiSmartRotationService("first,second", 0, 0, 1);
+				return rotation.executeWithRotation(model -> {
+					String response = ((GeminiService) call.getMock()).callSimpleTextAPI(call.getArgument(0),
+							call.getArgument(1), call.getArgument(2));
+					return call.<java.util.function.Function<String, ?>>getArgument(4).apply(response);
+				}, 1);
+			}
+			return org.mockito.Answers.RETURNS_DEFAULTS.answer(call);
+		});
+	}
+
+	@Test
+	void reviewRequiresNonemptyCardsAndCompleteClaimCoverage() throws Exception {
+		var job = new MultiSourceJob();
+		job.setOutputType("REVIEW_MATERIAL");
+		var json = new ObjectMapper();
+		assertFalse(SemanticEvidenceService.validReview(job, json.readTree("{\"flashcards\":[]}"), Set.of("a")));
+		var deck = json.readTree("""
+				{"flashcards":[{"front":"What is phi?","back":"Approximately 1.618.","claimIds":["a"]}]}
+				""");
+		assertTrue(SemanticEvidenceService.validReview(job, deck, Set.of("a")));
+		assertFalse(SemanticEvidenceService.validReview(job, deck, Set.of("a", "b")));
+		((com.fasterxml.jackson.databind.node.ObjectNode) deck.path("flashcards").get(0)).put("back", "");
+		assertFalse(SemanticEvidenceService.validReview(job, deck, Set.of("a")));
+	}
+
+	@Test
+	void incompatibleQuantitiesRemainSeparateAndAliasesResolve() throws Exception {
+		var json = new ObjectMapper();
+		var response = json.readTree("""
+				{"groups":[{"text":"Temperatures","claimIds":["c1","c2"]}],
+				 "flashcards":[{"front":"Temperature?","back":"100 C","claimIds":["c1"]}]}
+				""");
+		Map<String, Map<String, Object>> claims = Map.of("a", Map.of("text", "Water boils at 100 C"), "b",
+				Map.of("text", "Water freezes at 0 C"));
+		var result = SemanticEvidenceService.normalizeGroups(response, claims, Map.of("c1", "a", "c2", "b"));
+		assertEquals(2, result.path("groups").size());
+		assertEquals("Water freezes at 0 C", result.path("groups").get(1).path("text").asText());
+		assertEquals("a", result.path("flashcards").get(0).path("claimIds").get(0).asText());
+	}
+
 	@Test
 	void studyMaterialRequiresStructuredCoverageAndRendersLessons() throws Exception {
 		var job = new MultiSourceJob();
@@ -57,7 +102,7 @@ class SemanticEvidenceServiceTest {
 	@Test
 	void classifiesAll636PairsAndResumesAfterTwoBatches() throws Exception {
 		ObjectMapper json = new ObjectMapper();
-		GeminiService gemini = mock(GeminiService.class);
+		GeminiService gemini = groundedGemini();
 		FirebaseService firebase = mock(FirebaseService.class);
 		SemanticEvidenceService service = new SemanticEvidenceService(gemini, firebase, json,
 				mock(ValidationEventService.class), .80, "app", "summary", "semantic");
@@ -128,22 +173,23 @@ class SemanticEvidenceServiceTest {
 				org.mockito.ArgumentMatchers.startsWith("multi-source.semantic-pair-batch-"), anyMap(),
 				org.mockito.ArgumentMatchers.any());
 	}
-	@Test
-	void groundedMergeRequiresEveryClaimAndPreservesBothContributors() throws Exception {
-		GeminiService gemini = mock(GeminiService.class);
+	@org.junit.jupiter.params.ParameterizedTest
+	@org.junit.jupiter.params.provider.ValueSource(strings = {"NOTES", "REVIEW_MATERIAL", "STUDY_MATERIAL"})
+	void groundedMergeRequiresEveryClaimAndPreservesBothContributors(String outputType) throws Exception {
+		GeminiService gemini = groundedGemini();
 		FirebaseService firebase = mock(FirebaseService.class);
 		SemanticEvidenceService service = new SemanticEvidenceService(gemini, firebase, new ObjectMapper(),
 				mock(ValidationEventService.class), .80, "app", "summary", "semantic");
 		MultiSourceJob job = new MultiSourceJob();
 		job.setJobId("grounded-1");
-		job.setOutputType("STUDY_MATERIAL");
+		job.setOutputType(outputType);
 		job.setSourceFiles(List.of(source("a", "A"), source("b", "B")));
 		when(firebase.queryCollection("transcriptSegments", "sourceFileId", "a")).thenReturn(List.of(Map.of("segmentId",
 				"sa", "sourceFileId", "a", "text", "Water boils at 100 C.", "startMs", 0L, "endMs", 1000L)));
 		when(firebase.queryCollection("transcriptSegments", "sourceFileId", "b")).thenReturn(List
 				.of(Map.of("segmentId", "sb", "sourceFileId", "b", "text", "Water boils at 100 C.", "pageNumber", 3)));
 		when(gemini.callSimpleTextAPI(anyString(), eq("grounded-1"),
-				eq("multi-source.grounded-claims-0.generateContent"))).thenReturn(
+				eq("multi-source.grounded-claims-0.generateContent"))).thenReturn("{\"claims\":[{\"text\":\"truncated",
 						"{\"claims\":[{\"sourceFileId\":\"a\",\"segmentId\":\"sa\",\"quote\":\"Water boils at 100 C.\",\"text\":\"Boiling point is 100 C\"},{\"sourceFileId\":\"b\",\"segmentId\":\"sb\",\"quote\":\"Water boils at 100 C.\",\"text\":\"Boiling point is 100 C\"}]}");
 		String a = ValidationEventService
 				.digest("grounded-1:claim-v1:a:sa:Water boils at 100 C.:Boiling point is 100 C");
@@ -154,13 +200,19 @@ class SemanticEvidenceServiceTest {
 				.thenReturn("{\"summaryText\":\"Short abstract\",\"groups\":[]}",
 						new ObjectMapper().writeValueAsString(Map.of("summaryText", "Boiling point", "groups",
 								List.of(Map.of("claimIds", List.of(a, b), "text", "Water boils at 100 C")),
+								"flashcards",
+								List.of(Map.of(
+										"front", "Boiling temperature?", "back", "100 C", "claimIds", List.of(a, b))),
 								"studySections",
 								List.of(Map.of("title", "Boiling temperature", "content", "Water boils at 100 C.",
 										"claimIds", List.of(a, b)),
 										Map.of("title", "Review", "content", "Recall the boiling temperature: 100 C.",
 												"claimIds", List.of(a, b))))));
 		SemanticEvidenceService.GroundedResult result = service.evaluateGrounded(job);
-		assertTrue(result.summary().getFormattedSummaryText().contains("## Boiling temperature"));
+		if ("STUDY_MATERIAL".equals(outputType))
+			assertTrue(result.summary().getFormattedSummaryText().contains("## Boiling temperature"));
+		if ("REVIEW_MATERIAL".equals(outputType))
+			assertEquals(1, result.summary().getFlashcards().size());
 		verify(gemini, times(2)).callSimpleTextAPI(anyString(), eq("grounded-1"),
 				eq("multi-source.grounded-groups.generateContent"));
 		assertEquals(1, result.summary().getSummaryKeyPoints().size());
@@ -175,7 +227,7 @@ class SemanticEvidenceServiceTest {
 
 	@Test
 	void groundedMergeRejectsInventedQuote() throws Exception {
-		GeminiService gemini = mock(GeminiService.class);
+		GeminiService gemini = groundedGemini();
 		FirebaseService firebase = mock(FirebaseService.class);
 		SemanticEvidenceService service = new SemanticEvidenceService(gemini, firebase, new ObjectMapper(),
 				mock(ValidationEventService.class), .80, "app", "summary", "semantic");
@@ -211,7 +263,7 @@ class SemanticEvidenceServiceTest {
 
 	@Test
 	void incompleteSemanticBatchFailsInsteadOfPublishingPartialDeduplication() throws Exception {
-		GeminiService gemini = mock(GeminiService.class);
+		GeminiService gemini = groundedGemini();
 		FirebaseService firebase = mock(FirebaseService.class);
 		ValidationEventService events = mock(ValidationEventService.class);
 		SemanticEvidenceService service = new SemanticEvidenceService(gemini, firebase, new ObjectMapper(), events, .80,
@@ -239,7 +291,7 @@ class SemanticEvidenceServiceTest {
 
 	@Test
 	void decisionsReferencePersistedMergedPointAndAttributionIsPerContributor() throws Exception {
-		GeminiService gemini = mock(GeminiService.class);
+		GeminiService gemini = groundedGemini();
 		FirebaseService firebase = mock(FirebaseService.class);
 		ValidationEventService events = mock(ValidationEventService.class);
 		SemanticEvidenceService service = new SemanticEvidenceService(gemini, firebase, new ObjectMapper(), events, .80,
@@ -282,7 +334,7 @@ class SemanticEvidenceServiceTest {
 
 	@Test
 	void retryReusesCompletedSourceKeyPointCheckpoint() throws Exception {
-		GeminiService gemini = mock(GeminiService.class);
+		GeminiService gemini = groundedGemini();
 		FirebaseService firebase = mock(FirebaseService.class);
 		ValidationEventService events = mock(ValidationEventService.class);
 		SemanticEvidenceService service = new SemanticEvidenceService(gemini, firebase, new ObjectMapper(), events, .80,

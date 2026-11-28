@@ -1290,9 +1290,12 @@ public class GeminiService {
 				keyRotationManager.reportSuccess(KeyProvider.GEMINI, currentKey);
 				String responseBody = response.getBody();
 				if (responseBody == null || responseBody.isBlank())
-					throw new IllegalStateException("Gemini returned an empty text response");
+					throw new InvalidModelOutputException("Gemini returned an empty text response");
 				long parseStarted = System.nanoTime();
 				try {
+					JsonNode envelope = objectMapper.readTree(responseBody);
+					if ("MAX_TOKENS".equals(envelope.path("candidates").path(0).path("finishReason").asText()))
+						throw new InvalidModelOutputException("Gemini text output reached its token limit");
 					return validate.apply(extractTextFromStandardResponse(responseBody));
 				} finally {
 					log.info("Gemini text response parsed operation={} parseElapsedMs={}", operation,
@@ -1302,7 +1305,9 @@ public class GeminiService {
 				throw providerRateLimit(targetModel, currentKey, e);
 			} catch (GeminiBudgetExceededException | NonRetryableTaskException e) {
 				throw e;
-			} catch (JsonProcessingException | ApiException e) {
+			} catch (JsonProcessingException e) {
+				throw new InvalidModelOutputException("Malformed Gemini text response");
+			} catch (ApiException e) {
 				throw new IllegalStateException("Could not parse Gemini text response", e);
 			}
 		}, rotationMaxCycles);
