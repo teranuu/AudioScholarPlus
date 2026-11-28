@@ -373,10 +373,9 @@ public class GeminiBudgetService {
 		DocumentReference dayRef = modelRef(normalizedModel, "day-" + quotaDay(now));
 		DocumentReference availabilityRef = modelRef(normalizedModel, "availability");
 		boolean boundedStage = StringUtils.hasText(contextId) && isBoundedMultiSourceStage(operation);
-		boolean pairBatch = boundedStage && operation.startsWith("multi-source.semantic-pair-batch-");
-		DocumentReference stageRef = boundedStage
-				? stageRef(pairBatch ? contextId + ":" + normalizedModel : contextId)
-				: null;
+		// Bound retries per model so a failed provider does not consume every
+		// fallback's allowance.
+		DocumentReference stageRef = boundedStage ? stageRef(contextId + ":" + normalizedModel) : null;
 		try {
 			return firestore.runTransaction(transaction -> {
 				Usage minuteUsage = Usage.from(transaction.get(minuteRef).get().getData());

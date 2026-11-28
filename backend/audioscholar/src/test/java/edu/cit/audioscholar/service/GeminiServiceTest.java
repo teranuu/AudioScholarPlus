@@ -79,6 +79,40 @@ class GeminiServiceTest {
 	// ====================
 
 	@Test
+	void standaloneTextUsesAllConfiguredModelsBeforeLastFallbackSucceeds() throws Exception {
+		var properties = new java.util.Properties();
+		try (var input = Files.newInputStream(Path.of("src/main/resources/application.properties"))) {
+			properties.load(input);
+		}
+		String configured = properties.getProperty("gemini.model-hierarchy");
+		String hierarchy = configured.substring(configured.indexOf(':') + 1, configured.length() - 1);
+		List<String> models = List.of("gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-4-hydrogen",
+				"gemini-3.8-flash", "gemini-3.6-flash", "gemini-3-flash-preview", "gemini-2.5-flash",
+				"gemini-2.5-flash-lite");
+		assertEquals(models, List.of(hierarchy.split(",")));
+		ReflectionTestUtils.setField(geminiService, "rotationService",
+				new GeminiSmartRotationService(hierarchy, 0, 0, 1));
+		when(keyRotationManager.getKey(KeyProvider.GEMINI)).thenReturn(API_KEY);
+		var attempted = new java.util.ArrayList<String>();
+		String response = new ObjectMapper().writeValueAsString(Map.of("candidates",
+				List.of(Map.of("finishReason", "STOP", "content", Map.of("parts", List.of(Map.of("text", "OK")))))));
+		when(restTemplate.exchange(anyString(), eq(HttpMethod.POST), any(HttpEntity.class), eq(String.class)))
+				.thenAnswer(invocation -> {
+					String url = invocation.getArgument(0);
+					String model = url.substring(url.indexOf("/models/") + 8, url.indexOf(":generateContent"));
+					attempted.add(model);
+					if (!model.equals(models.get(7)))
+						throw HttpServerErrorException.create(HttpStatus.SERVICE_UNAVAILABLE, "Unavailable",
+								HttpHeaders.EMPTY, new byte[0], StandardCharsets.UTF_8);
+					return ResponseEntity.ok(response);
+				});
+		assertEquals("OK", geminiService.callSimpleTextAPI("Reply OK"));
+		assertEquals(models, attempted);
+		for (String model : models)
+			verify(requestGovernor).acquire("simple-text.generateContent", 100L, null, model);
+	}
+
+	@Test
 	void callSimpleTextApiAcceptsFencedMultiSourceJsonAndRequestsJsonOutput() throws Exception {
 		doAnswer(invocation -> invocation.<Function<String, String>>getArgument(0).apply("gemini-2.5-flash"))
 				.when(rotationService).executeWithRotation(any(), anyInt());

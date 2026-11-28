@@ -131,14 +131,16 @@ class GeminiBudgetServiceTest {
 	}
 
 	@Test
-	void multiSourceStageAttemptLimitSpansModelRotation() {
+	void multiSourceStageAttemptLimitAllowsEveryModelButBoundsEach() {
 		GeminiBudgetService service = service(20);
 		String operation = "multi-source.key-point-batch.generateContent";
-		service.reserveModel("gemini-a", operation, 100, "job-1");
-		service.reserveModel("gemini-b", operation, 100, "job-1");
-
-		assertThatThrownBy(() -> service.reserveModel("gemini-c", operation, 100, "job-1"))
-				.isInstanceOf(GeminiStageRequestLimitException.class);
+		for (int i = 0; i < 8; i++) {
+			String model = "gemini-" + i;
+			service.reserveModel(model, operation, 100, "job-1");
+			service.reserveModel(model, operation, 100, "job-1");
+			assertThatThrownBy(() -> service.reserveModel(model, operation, 100, "job-1"))
+					.isInstanceOf(GeminiStageRequestLimitException.class);
+		}
 	}
 
 	@Test

@@ -60,7 +60,7 @@ public class GeminiService {
 	@Value("${gemini.api.model.summarization:gemini-2.5-flash}")
 	private String summarizationModelName;
 
-	@Value("${gemini.transcription.models:${gemini.model-hierarchy:gemini-2.5-flash}}")
+	@Value("${gemini.transcription.models:gemini-2.5-flash}")
 	private String transcriptionModels;
 
 	@Value("${gemini.files.poll-interval-ms:2000}")
@@ -1271,119 +1271,41 @@ public class GeminiService {
 
 		HttpEntity<Map<String, Object>> requestEntity = new HttpEntity<>(requestBody, headers);
 
-		log.info("Calling Gemini Simple Text API (Model: {})", TRANSCRIPTION_MODEL_NAME);
-		if (multiSourceOperation) {
-			return rotationService.executeWithRotation(targetModel -> {
-				String currentKey = keyRotationManager.getKey(KeyProvider.GEMINI);
-				String url = UriComponentsBuilder.fromUriString(API_BASE_URL + GENERATE_CONTENT_PATH)
-						.queryParam("key", currentKey).buildAndExpand(targetModel).toUriString();
-				try {
-					long estimatedInputTokens = guardrailService.validateSummaryInput(promptText, 0);
-					reserveGemini(operation, estimatedInputTokens, contextId, targetModel);
-					long providerStarted = System.nanoTime();
-					ResponseEntity<String> response;
-					try {
-						response = restTemplate.exchange(url, HttpMethod.POST, requestEntity, String.class);
-					} finally {
-						log.info("Multi-source Gemini provider operation={} model={} httpElapsedMs={}", operation,
-								targetModel, java.util.concurrent.TimeUnit.NANOSECONDS
-										.toMillis(System.nanoTime() - providerStarted));
-					}
-					keyRotationManager.reportSuccess(KeyProvider.GEMINI, currentKey);
-					String responseBody = response.getBody();
-					if (responseBody == null || responseBody.isBlank())
-						throw new IllegalStateException("Gemini returned an empty multi-source semantic response");
-					long parseStarted = System.nanoTime();
-					try {
-						return validate.apply(extractTextFromStandardResponse(responseBody));
-					} finally {
-						log.info("Multi-source Gemini response parsed operation={} parseElapsedMs={}", operation,
-								java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - parseStarted));
-					}
-				} catch (HttpClientErrorException.TooManyRequests e) {
-					throw providerRateLimit(targetModel, currentKey, e);
-				} catch (GeminiBudgetExceededException | NonRetryableTaskException e) {
-					throw e;
-				} catch (JsonProcessingException | ApiException e) {
-					throw new IllegalStateException("Could not parse Gemini multi-source semantic response", e);
-				}
-			}, rotationMaxCycles);
-		}
-
-		return validate.apply(callStandaloneTextAPI(promptText, contextId, operation, requestEntity));
-	}
-
-	private String callStandaloneTextAPI(String promptText, String contextId, String operation,
-			HttpEntity<Map<String, Object>> requestEntity) {
-		int maxAttempts = MAX_RETRIES;
-		for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+		log.info("Calling Gemini text API with configured model rotation for {}", operation);
+		return rotationService.executeWithRotation(targetModel -> {
 			String currentKey = keyRotationManager.getKey(KeyProvider.GEMINI);
-			String simpleTextUrl = UriComponentsBuilder.fromUriString(API_BASE_URL + GENERATE_CONTENT_PATH)
-					.queryParam("key", currentKey).buildAndExpand(TRANSCRIPTION_MODEL_NAME).toUriString();
-
+			String url = UriComponentsBuilder.fromUriString(API_BASE_URL + GENERATE_CONTENT_PATH)
+					.queryParam("key", currentKey).buildAndExpand(targetModel).toUriString();
 			try {
 				long estimatedInputTokens = guardrailService.validateSummaryInput(promptText, 0);
-				reserveGemini(operation, estimatedInputTokens, contextId, TRANSCRIPTION_MODEL_NAME);
-				ResponseEntity<String> response = restTemplate.exchange(simpleTextUrl, HttpMethod.POST, requestEntity,
-						String.class);
+				reserveGemini(operation, estimatedInputTokens, contextId, targetModel);
+				long providerStarted = System.nanoTime();
+				ResponseEntity<String> response;
+				try {
+					response = restTemplate.exchange(url, HttpMethod.POST, requestEntity, String.class);
+				} finally {
+					log.info("Gemini text provider operation={} model={} httpElapsedMs={}", operation, targetModel,
+							java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - providerStarted));
+				}
 				keyRotationManager.reportSuccess(KeyProvider.GEMINI, currentKey);
-				log.info("Gemini Simple Text API call successful on attempt {} using model {}. Status: {}", attempt,
-						TRANSCRIPTION_MODEL_NAME, response.getStatusCode());
-
 				String responseBody = response.getBody();
-				if (responseBody == null || responseBody.isBlank()) {
-					log.warn("Gemini Simple Text API returned successful status ({}) but empty body.",
-							response.getStatusCode());
-					if (attempt == maxAttempts) {
-						return createErrorResponse("Empty Response",
-								"API returned success status but no content after configured attempts.");
-					}
-					sleepForRetry(attempt);
-					continue;
+				if (responseBody == null || responseBody.isBlank())
+					throw new IllegalStateException("Gemini returned an empty text response");
+				long parseStarted = System.nanoTime();
+				try {
+					return validate.apply(extractTextFromStandardResponse(responseBody));
+				} finally {
+					log.info("Gemini text response parsed operation={} parseElapsedMs={}", operation,
+							java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - parseStarted));
 				}
-
-				String extractedText = extractTextFromStandardResponse(responseBody);
-				log.info("Successfully extracted simple text response (length: {}).", extractedText.length());
-				return extractedText;
-
-			} catch (GeminiBudgetExceededException e) {
+			} catch (HttpClientErrorException.TooManyRequests e) {
+				throw providerRateLimit(targetModel, currentKey, e);
+			} catch (GeminiBudgetExceededException | NonRetryableTaskException e) {
 				throw e;
-			} catch (NonRetryableTaskException e) {
-				throw e;
-			} catch (ApiException e) {
-				log.error("Gemini Simple Text API Error on attempt {}: {}", attempt, e.getMessage(), e);
-				return createErrorResponse("Simple Text API Error", e.getMessage());
-			} catch (HttpServerErrorException | ResourceAccessException e) {
-				log.warn("Gemini Simple Text API call failed on attempt {}/{} with retryable error: {}. Retrying...",
-						attempt, maxAttempts, e.getMessage());
-				if (attempt == maxAttempts) {
-					log.error("Gemini Simple Text API call failed after {} attempts.", maxAttempts, e);
-					return createErrorResponse("API Request Failed (Server/Network)", e.getMessage());
-				}
-				sleepForRetry(attempt);
-			} catch (HttpClientErrorException e) {
-				int statusCode = e.getStatusCode().value();
-				if (statusCode == 429) {
-					providerRateLimit(TRANSCRIPTION_MODEL_NAME, currentKey, e);
-				} else if (statusCode == 403)
-					keyRotationManager.reportError(KeyProvider.GEMINI, currentKey, statusCode);
-				log.error("Gemini Simple Text API client error: status={}", e.getStatusCode(), e);
-				String details = parseErrorDetails(e);
-				return createErrorResponse("API Client Error: " + e.getStatusCode(), details);
-			} catch (RestClientResponseException e) {
-				log.error("Gemini Simple Text API REST client error: status={}", e.getStatusCode(), e);
-				return createErrorResponse("API Request Failed (REST Client)", e.getMessage());
-			} catch (JsonProcessingException e) {
-				log.error("Error parsing successful Gemini Simple Text response JSON on attempt {}: {}", attempt,
-						e.getMessage(), e);
-				return createErrorResponse("Response Parsing Error", e.getMessage());
-			} catch (RuntimeException e) {
-				log.error("Unexpected runtime error during Gemini Simple Text API processing on attempt {}: {}",
-						attempt, e.getMessage(), e);
-				return createErrorResponse("Simple Text Processing Error", e.getMessage());
+			} catch (JsonProcessingException | ApiException e) {
+				throw new IllegalStateException("Could not parse Gemini text response", e);
 			}
-		}
-		return createErrorResponse("API Request Failed", "Max retries reached for simple text or unexpected flow.");
+		}, rotationMaxCycles);
 	}
 
 	private String getAudioMimeType(String fileName) {
