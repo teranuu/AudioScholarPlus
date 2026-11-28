@@ -101,6 +101,9 @@ class GeminiServiceTest {
 					String url = invocation.getArgument(0);
 					String model = url.substring(url.indexOf("/models/") + 8, url.indexOf(":generateContent"));
 					attempted.add(model);
+					if (model.equals(models.get(0)))
+						return ResponseEntity.ok(
+								"{\"candidates\":[{\"finishReason\":\"MAX_TOKENS\",\"content\":{\"parts\":[{\"text\":\"partial\"}]}}]}");
 					if (!model.equals(models.get(7)))
 						throw HttpServerErrorException.create(HttpStatus.SERVICE_UNAVAILABLE, "Unavailable",
 								HttpHeaders.EMPTY, new byte[0], StandardCharsets.UTF_8);
