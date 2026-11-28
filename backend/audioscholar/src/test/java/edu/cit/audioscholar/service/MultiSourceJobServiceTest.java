@@ -381,7 +381,8 @@ class MultiSourceJobServiceTest {
 				any(MultiSourceJobMessage.class));
 		verify(harness.repository, atLeastOnce()).saveIfNonterminal(
 				argThat(job -> "PROCESSING_QUEUED".equals(job.getStatus()) && job.getQuotaRetryAt() != null
-						&& !job.getQuotaRetryAt().toInstant().isBefore(retryAt.minusSeconds(1))));
+						&& !job.getQuotaRetryAt().toInstant().isBefore(retryAt.minusSeconds(1))
+						&& !job.isMeasurementIncomplete()));
 		verify(harness.repository, never()).transitionTerminal(any(), eq("JOB_COMPLETED"), anyString(), anyList(),
 				anyMap());
 	}

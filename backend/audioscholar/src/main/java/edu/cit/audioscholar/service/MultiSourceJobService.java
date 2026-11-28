@@ -453,8 +453,8 @@ public class MultiSourceJobService {
 								grounded ? "grounded-merge-v1" : "semantic-clustering-batch-v2"));
 			} catch (Exception enrichmentFailure) {
 				// Attribution and duplicate validation are required publication stages.
-				// Retain the summary checkpoint, then use the normal retry/failure path.
-				job.setMeasurementIncomplete(true);
+				// Transient generation failures are retried; they are not lost measurement
+				// records.
 				job.setSemanticEnrichmentStatus("INCOMPLETE");
 				job.setSemanticEnrichmentFailure(sanitizeFailure(enrichmentFailure.getMessage()));
 				throw enrichmentFailure;
