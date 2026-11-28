@@ -33,6 +33,28 @@ import edu.cit.audioscholar.model.Summary;
 
 class SemanticEvidenceServiceTest {
 	@Test
+	void studyMaterialRequiresStructuredCoverageAndRendersLessons() throws Exception {
+		var job = new MultiSourceJob();
+		job.setOutputType("STUDY_MATERIAL");
+		var json = new ObjectMapper();
+		assertFalse(SemanticEvidenceService.validStudyGuide(job,
+				json.readTree("{\"summaryText\":\"A short abstract\"}"), Set.of("a", "b")));
+		var guide = json.readTree(
+				"""
+						{"studySections":[
+						 {"title":"Definitions and relationships","content":"Phi is approximately 1.618. Ratios of successive Fibonacci numbers approach phi.","claimIds":["a","b"]},
+						 {"title":"Key terms and review","content":"Golden ratio: approximately 1.618.","claimIds":["a"]}]}
+						""");
+		assertTrue(SemanticEvidenceService.validStudyGuide(job, guide, Set.of("a", "b")));
+		assertFalse(SemanticEvidenceService.validStudyGuide(job, guide, Set.of("a", "b", "missing")));
+		assertFalse(SemanticEvidenceService.validStudyGuide(job, guide, Set.of("a")));
+		String rendered = SemanticEvidenceService.renderStudyGuide(job, guide);
+		assertTrue(rendered.contains("## Definitions and relationships"));
+		assertTrue(rendered.contains("1.618"));
+		assertTrue(rendered.contains("## Key terms and review"));
+	}
+
+	@Test
 	void classifiesAll636PairsAndResumesAfterTwoBatches() throws Exception {
 		ObjectMapper json = new ObjectMapper();
 		GeminiService gemini = mock(GeminiService.class);
@@ -114,7 +136,7 @@ class SemanticEvidenceServiceTest {
 				mock(ValidationEventService.class), .80, "app", "summary", "semantic");
 		MultiSourceJob job = new MultiSourceJob();
 		job.setJobId("grounded-1");
-		job.setOutputType("NOTES");
+		job.setOutputType("STUDY_MATERIAL");
 		job.setSourceFiles(List.of(source("a", "A"), source("b", "B")));
 		when(firebase.queryCollection("transcriptSegments", "sourceFileId", "a")).thenReturn(List.of(Map.of("segmentId",
 				"sa", "sourceFileId", "a", "text", "Water boils at 100 C.", "startMs", 0L, "endMs", 1000L)));
@@ -129,9 +151,18 @@ class SemanticEvidenceServiceTest {
 				.digest("grounded-1:claim-v1:b:sb:Water boils at 100 C.:Boiling point is 100 C");
 		when(gemini.callSimpleTextAPI(anyString(), eq("grounded-1"),
 				eq("multi-source.grounded-groups.generateContent")))
-				.thenReturn("{\"summaryText\":\"Boiling point\",\"groups\":[{\"claimIds\":[\"" + a + "\",\"" + b
-						+ "\"],\"text\":\"Water boils at 100 C\"}]}");
+				.thenReturn("{\"summaryText\":\"Short abstract\",\"groups\":[]}",
+						new ObjectMapper().writeValueAsString(Map.of("summaryText", "Boiling point", "groups",
+								List.of(Map.of("claimIds", List.of(a, b), "text", "Water boils at 100 C")),
+								"studySections",
+								List.of(Map.of("title", "Boiling temperature", "content", "Water boils at 100 C.",
+										"claimIds", List.of(a, b)),
+										Map.of("title", "Review", "content", "Recall the boiling temperature: 100 C.",
+												"claimIds", List.of(a, b))))));
 		SemanticEvidenceService.GroundedResult result = service.evaluateGrounded(job);
+		assertTrue(result.summary().getFormattedSummaryText().contains("## Boiling temperature"));
+		verify(gemini, times(2)).callSimpleTextAPI(anyString(), eq("grounded-1"),
+				eq("multi-source.grounded-groups.generateContent"));
 		assertEquals(1, result.summary().getSummaryKeyPoints().size());
 		var evidence = result.summary().getSummaryKeyPoints().get(0).getClaimEvidence();
 		assertEquals("00:01", evidence.get(0).get("endTime"));

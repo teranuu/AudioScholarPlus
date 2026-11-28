@@ -68,7 +68,7 @@ public class TimedTranscriptSegmentService {
 		Map<String, Map<String, Object>> pending = new LinkedHashMap<>();
 		for (int i = 0; i < pages.size(); i++) {
 			int passage = 0;
-			for (String text : pages.get(i).split("(?<=[.!?])\\s+|\\R+")) {
+			for (String text : pages.get(i).replaceAll("\\s+", " ").split("(?<=[.!?])\\s+")) {
 				if (text.isBlank())
 					continue;
 				String id = ValidationEventService
@@ -89,8 +89,13 @@ public class TimedTranscriptSegmentService {
 	private List<Map<String, Object>> persistTimed(SourceFile source, List<TimedWord> words) {
 		List<Map<String, Object>> result = new ArrayList<>();
 		Map<String, Map<String, Object>> pending = new LinkedHashMap<>();
-		for (int index = 0; index < words.size(); index += 12) {
-			List<TimedWord> passage = words.subList(index, Math.min(index + 12, words.size()));
+		for (int index = 0; index < words.size();) {
+			int endIndex = index;
+			do {
+				endIndex++;
+			} while (endIndex < words.size() && endIndex - index < 100
+					&& !words.get(endIndex - 1).text().matches(".*[.!?]$"));
+			List<TimedWord> passage = words.subList(index, endIndex);
 			String text = passage.stream().map(TimedWord::text).reduce((a, b) -> a + " " + b).orElse("");
 			String id = ValidationEventService.digest(source.getSourceFileId() + ":" + index + ":" + text);
 			Map<String, Object> row = new LinkedHashMap<>();
@@ -102,9 +107,10 @@ public class TimedTranscriptSegmentService {
 			row.put("contentHash", ValidationEventService.digest(text));
 			row.put("textArtifactRef", "transcriptSegments/" + id);
 			row.put("text", text);
-			row.put("algorithmVersion", "deepgram-word-timing-v1");
+			row.put("algorithmVersion", "deepgram-sentence-timing-v2");
 			pending.put(id, row);
 			result.add(row);
+			index = endIndex;
 			if (pending.size() == 450) {
 				firebase.saveDataBatch("transcriptSegments", pending);
 				pending = new LinkedHashMap<>();
