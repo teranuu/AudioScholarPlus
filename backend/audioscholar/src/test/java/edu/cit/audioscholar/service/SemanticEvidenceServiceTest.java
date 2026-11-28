@@ -48,6 +48,42 @@ class SemanticEvidenceServiceTest {
 	}
 
 	@Test
+	void missingSourcePassagesFailBeforeSpendingGeminiRequests() throws Exception {
+		var gemini = groundedGemini();
+		var firebase = mock(FirebaseService.class);
+		var service = new SemanticEvidenceService(gemini, firebase, new ObjectMapper(),
+				mock(ValidationEventService.class), .80, "app", "summary", "semantic");
+		var job = new MultiSourceJob();
+		job.setJobId("missing-passages");
+		job.setOutputType("REVIEW_MATERIAL");
+		job.setSourceFiles(List.of(source("a", "A")));
+		var failure = assertThrows(IllegalStateException.class, () -> service.evaluateGrounded(job));
+		assertTrue(failure.getMessage().contains("No usable transcript passages for source A"));
+		org.mockito.Mockito.verifyNoInteractions(gemini);
+	}
+
+	@Test
+	void extractionMustCoverEveryPartitionSourceAndUseOnlyItsPassages() throws Exception {
+		var json = new ObjectMapper();
+		Map<String, Map<String, Object>> passages = Map.of("sa", Map.of("sourceFileId", "a", "text", "Shared fact."),
+				"sb", Map.of("sourceFileId", "b", "text", "Shared fact."), "sc",
+				Map.of("sourceFileId", "c", "text", "Shared fact."));
+		var partial = json.readTree("""
+				{"claims":[{"sourceFileId":"a","segmentId":"sa","quote":"Shared fact.","text":"Shared fact"}]}
+				""");
+		assertFalse(SemanticEvidenceService.validGroundedPartition(partial, passages));
+		assertFalse(SemanticEvidenceService.validGroundedPartition(json.readTree("{\"claims\":[]}"), passages));
+		var complete = partial.deepCopy();
+		((com.fasterxml.jackson.databind.node.ArrayNode) complete.path("claims")).addObject().put("sourceFileId", "b")
+				.put("segmentId", "sb").put("quote", "Shared fact.").put("text", "Shared fact");
+		assertFalse(SemanticEvidenceService.validGroundedPartition(complete, passages));
+		((com.fasterxml.jackson.databind.node.ArrayNode) complete.path("claims")).addObject().put("sourceFileId", "c")
+				.put("segmentId", "sc").put("quote", "Shared fact.").put("text", "Shared fact");
+		assertTrue(SemanticEvidenceService.validGroundedPartition(complete, passages));
+		assertFalse(SemanticEvidenceService.validGroundedPartition(complete, Map.of("sa", passages.get("sa"))));
+	}
+
+	@Test
 	void reviewRequiresNonemptyCardsAndCompleteClaimCoverage() throws Exception {
 		var job = new MultiSourceJob();
 		job.setOutputType("REVIEW_MATERIAL");
@@ -184,12 +220,19 @@ class SemanticEvidenceServiceTest {
 		job.setJobId("grounded-1");
 		job.setOutputType(outputType);
 		job.setSourceFiles(List.of(source("a", "A"), source("b", "B")));
+		// A previous attempt saved a quote-valid response that omitted source B.
+		String partialExtraction = "{\"claims\":[{\"sourceFileId\":\"a\",\"segmentId\":\"sa\",\"quote\":\"Water boils at 100 C.\",\"text\":\"Boiling point is 100 C\"}]}";
+		when(firebase.getData("multiSourceStageCheckpoints",
+				ValidationEventService.digest("grounded-1:grounded-claims-v1:0")))
+				.thenReturn(Map.of("pipelineVersion", "grounded-merge-v1", "response",
+						new ObjectMapper().readTree(partialExtraction)));
+
 		when(firebase.queryCollection("transcriptSegments", "sourceFileId", "a")).thenReturn(List.of(Map.of("segmentId",
 				"sa", "sourceFileId", "a", "text", "Water boils at 100 C.", "startMs", 0L, "endMs", 1000L)));
 		when(firebase.queryCollection("transcriptSegments", "sourceFileId", "b")).thenReturn(List
 				.of(Map.of("segmentId", "sb", "sourceFileId", "b", "text", "Water boils at 100 C.", "pageNumber", 3)));
 		when(gemini.callSimpleTextAPI(anyString(), eq("grounded-1"),
-				eq("multi-source.grounded-claims-0.generateContent"))).thenReturn("{\"claims\":[{\"text\":\"truncated",
+				eq("multi-source.grounded-claims-0.generateContent"))).thenReturn(partialExtraction,
 						"{\"claims\":[{\"sourceFileId\":\"a\",\"segmentId\":\"sa\",\"quote\":\"Water boils at 100 C.\",\"text\":\"Boiling point is 100 C\"},{\"sourceFileId\":\"b\",\"segmentId\":\"sb\",\"quote\":\"Water boils at 100 C.\",\"text\":\"Boiling point is 100 C\"}]}");
 		String a = ValidationEventService
 				.digest("grounded-1:claim-v1:a:sa:Water boils at 100 C.:Boiling point is 100 C");
@@ -221,6 +264,11 @@ class SemanticEvidenceServiceTest {
 		assertEquals("3", evidence.get(1).get("pageNumber"));
 		assertFalse(evidence.get(1).containsKey("startTime"));
 		assertEquals(2, result.attributions().size());
+		verify(gemini, times(2)).callSimpleTextAPI(anyString(), eq("grounded-1"),
+				eq("multi-source.grounded-claims-0.generateContent"));
+		verify(firebase).saveData(eq("multiSourceStageCheckpoints"),
+				eq(ValidationEventService.digest("grounded-1:grounded-claims-v1:0")), anyMap());
+
 		assertTrue(result.attributions().stream().allMatch(x -> "MULTI_SOURCE".equals(x.getAttributionStatus())));
 		verify(firebase).createEvidenceBatch(eq("multiSourceGroupCoverage"), anyMap());
 	}
