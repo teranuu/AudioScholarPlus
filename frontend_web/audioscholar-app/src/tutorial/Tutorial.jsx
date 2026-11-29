@@ -1,6 +1,8 @@
 import { createContext, useContext, useEffect, useState } from 'react';
 import { Link, useLocation } from 'react-router-dom';
 import { advanceTutorial, initialTutorial, readTutorial, samples, tutorialKey, tutorialSteps } from './tutorialState';
+import GuidedWalkthrough from './GuidedWalkthrough';
+import { tutorialDestination } from './walkthroughSteps';
 
 const TutorialContext = createContext(null);
 
@@ -9,11 +11,14 @@ export function TutorialProvider({ children }) {
   const userId = localStorage.getItem('AuthToken') && localStorage.getItem('userId');
   const [account, setAccount] = useState(userId);
   const [state, setState] = useState(() => readTutorial(userId));
+  const [walkthroughVisible, setWalkthroughVisible] = useState(true);
+  const [walkthroughRun, setWalkthroughRun] = useState(0);
 
   useEffect(() => {
     if (account !== userId) {
       setAccount(userId);
       setState(readTutorial(userId));
+      setWalkthroughVisible(true);
     }
   }, [account, userId, location.pathname]);
 
@@ -28,14 +33,17 @@ export function TutorialProvider({ children }) {
 
   const value = {
     state: account === userId ? state : initialTutorial,
-    start: () => update({ ...initialTutorial, enabled: true }),
-    resume: () => update((current) => ({ ...current, enabled: true })),
+    start: () => { setWalkthroughRun((run) => run + 1); setWalkthroughVisible(true); update({ ...initialTutorial, enabled: true }); },
+    resume: () => { setWalkthroughVisible(true); update((current) => ({ ...current, enabled: true })); },
+    walkthroughVisible,
+    showWalkthrough: () => setWalkthroughVisible(true),
+    pauseWalkthrough: () => setWalkthroughVisible(false),
     disable: () => update((current) => ({ ...current, enabled: false, dismissed: true })),
     dismiss: () => update((current) => ({ ...current, dismissed: true })),
     retryMulti: () => update((current) => ({ ...current, step: 4, jobId: null })),
     advance: (event) => update((current) => advanceTutorial(current, event)),
   };
-  return <TutorialContext.Provider value={value}>{children}</TutorialContext.Provider>;
+  return <TutorialContext.Provider value={value}>{children}<GuidedWalkthrough key={`${userId}:${walkthroughRun}`} state={value.state} pathname={location.pathname} account={userId} visible={walkthroughVisible} onPause={value.pauseWalkthrough} /></TutorialContext.Provider>;
 }
 
 export function useTutorial() {
@@ -43,7 +51,7 @@ export function useTutorial() {
 }
 
 function SampleLinks({ sourceIndexes }) {
-  return <ul className="mt-3 space-y-2 text-sm">
+  return <ul data-tutorial="samples" className="mt-3 space-y-2 text-sm">
     {sourceIndexes.map((index) => {
       const sample = samples[index];
       return <li key={sample.id} className="flex flex-wrap items-center gap-2">
@@ -56,26 +64,30 @@ function SampleLinks({ sourceIndexes }) {
 }
 
 export function TutorialPanel({ detail, action, actionLabel, children }) {
-  const { state, disable } = useTutorial();
+  const { state, disable, walkthroughVisible, showWalkthrough, pauseWalkthrough } = useTutorial();
+  const location = useLocation();
   if (!state.enabled) return null;
   const currentStep = tutorialSteps[state.step];
-  return <section aria-label="Guided tutorial" className="mb-6 rounded-xl border border-teal-300 bg-teal-50 p-4 text-gray-900 shadow-sm dark:border-teal-700 dark:bg-gray-800 dark:text-gray-100">
+  return <section data-tutorial="panel" aria-label="Guided tutorial" className="mb-6 rounded-xl border border-teal-300 bg-teal-50 p-4 text-gray-900 shadow-sm dark:border-teal-700 dark:bg-gray-800 dark:text-gray-100">
     <div className="flex flex-wrap items-start justify-between gap-3">
       <div>
         <p className="text-sm text-teal-800 dark:text-teal-300">Guided tutorial · {state.step < 6 ? `Step ${state.step + 1} of 6` : 'Complete'}</p>
         <h2 className="text-lg font-semibold" tabIndex="-1">{currentStep || 'Both tasks complete'}</h2>
       </div>
-      <button type="button" onClick={disable} className="text-sm underline">Turn off tutorial</button>
+      <div className="flex flex-wrap gap-3 text-sm">
+        <button type="button" onClick={walkthroughVisible ? pauseWalkthrough : showWalkthrough} className="underline">{walkthroughVisible ? 'Pause walkthrough' : 'Resume walkthrough'}</button>
+        <button type="button" onClick={disable} className="underline">Turn off tutorial</button>
+      </div>
     </div>
     {state.step === 6 ? <p className="mt-2">You’ve completed both tasks. Please return to the research team for the next step.</p> : <>
       {detail && <p className="mt-2 text-sm">{detail}</p>}
+      {location.pathname !== tutorialDestination(state) && <Link className="mt-3 inline-block rounded bg-teal-700 px-4 py-2 text-white" to={tutorialDestination(state)}>Go to current task</Link>}
       {(state.step === 0 || state.step === 4) && <SampleLinks sourceIndexes={state.step === 0 ? [0] : [0, 1, 2]} />}
       {state.step === 1 && <p className="mt-2 text-sm">Leave the page open while processing. Avoid refreshing, cancelling, or submitting the same recording again.</p>}
       {state.step === 5 && <p className="mt-2 text-sm">Wait until all three sources finish. Read the full merged output, key points, source labels, evidence, timestamps, and references for Sources 1–3.</p>}
       {children}
       {action && <div className="mt-3">{typeof action === 'string' ? <Link className="inline-block rounded bg-teal-700 px-4 py-2 text-white" to={action}>{actionLabel}</Link> : <button type="button" className="rounded bg-teal-700 px-4 py-2 text-white disabled:opacity-50" onClick={action} disabled={!actionLabel}>{actionLabel}</button>}</div>}
-      <details className="mt-3 text-sm md:hidden"><summary className="cursor-pointer">Show all steps</summary><ol className="mt-2 list-decimal pl-5">{tutorialSteps.map((step, index) => <li key={step} aria-current={index === state.step ? 'step' : undefined}>{step}</li>)}</ol></details>
-      <ol className="mt-3 hidden flex-wrap gap-x-5 gap-y-1 text-xs md:flex">{tutorialSteps.map((step, index) => <li key={step} className={index === state.step ? 'font-bold text-teal-800' : ''} aria-current={index === state.step ? 'step' : undefined}>{index + 1}. {step}</li>)}</ol>
+      <nav aria-label="Tutorial workflow" className="mt-3"><ol className="flex flex-wrap gap-x-5 gap-y-2 text-xs">{tutorialSteps.map((step, index) => <li key={step} className={index === state.step ? 'font-bold text-teal-800 dark:text-teal-300' : ''} aria-current={index === state.step ? 'step' : undefined}>{index <= state.step ? <Link className="underline" to={tutorialDestination(state, index)}>{index + 1}. {step}</Link> : <span>{index + 1}. {step}</span>}</li>)}</ol></nav>
     </>}
   </section>;
 }

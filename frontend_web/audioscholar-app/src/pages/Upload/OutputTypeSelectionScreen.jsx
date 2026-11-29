@@ -31,6 +31,7 @@ const OutputTypeCard = ({ option, selected, disabled, onSelect }) => (
   <button
     type="button"
     onClick={() => onSelect(option.value)}
+    aria-pressed={selected}
     disabled={disabled}
     className={`text-left border rounded-lg p-4 transition-all duration-150 ${
       selected
@@ -46,6 +47,7 @@ const OutputTypeCard = ({ option, selected, disabled, onSelect }) => (
 const ContinueProcessingButton = ({ disabled, loading }) => (
   <button
     type="submit"
+    data-tutorial="single-submit"
     disabled={disabled}
     className={`w-full bg-[#2D8A8A] text-white py-3 px-4 rounded-lg font-medium flex items-center justify-center gap-2 transition-all duration-200 ease-in-out ${disabled ? 'opacity-50 cursor-not-allowed' : 'hover:bg-[#236b6b] hover:shadow-md transform hover:-translate-y-0.5'}`}
   >
@@ -354,6 +356,11 @@ const OutputTypeSelectionScreen = () => {
             <div className="mb-4">
               <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1 font-semibold">Audio File (Required)</label>
               <div
+                data-tutorial="single-media"
+                data-tutorial-ready={Boolean(selectedAudioFile)}
+                role="button"
+                tabIndex={loading ? -1 : 0}
+                onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); handleAudioClick(); } }}
                 onClick={handleAudioClick}
                 className={`border-2 border-dashed border-gray-300 dark:border-gray-600 rounded-lg p-6 text-center transition-colors duration-200 ${loading ? 'opacity-60 cursor-not-allowed bg-gray-100 dark:bg-gray-700' : 'cursor-pointer hover:bg-gray-100 dark:hover:bg-gray-700 hover:border-teal-400 dark:hover:border-teal-400'}`}
               >
@@ -432,6 +439,7 @@ const OutputTypeSelectionScreen = () => {
                 <input
                   type="text"
                   id="audio-title"
+                  data-tutorial="single-title"
                   className="w-full px-4 py-2 border border-gray-300 dark:border-gray-600 rounded-lg focus:ring-2 focus:ring-teal-500 focus:border-teal-500 dark:bg-gray-700 dark:text-white transition duration-150 ease-in-out shadow-sm disabled:bg-gray-100 dark:disabled:bg-gray-800 disabled:cursor-not-allowed"
                   placeholder="Enter title for your recording (required)"
                   value={title}
@@ -460,7 +468,7 @@ const OutputTypeSelectionScreen = () => {
                   <label className="block text-sm font-bold text-gray-700 dark:text-gray-300">Output Type</label>
                   <span className="text-xs text-gray-500 dark:text-gray-400">Required</span>
                 </div>
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                <div data-tutorial="single-output" data-tutorial-ready={Boolean(outputType)} className="grid grid-cols-1 md:grid-cols-3 gap-3">
                   {OUTPUT_TYPES.map((option) => (
                     <OutputTypeCard
                       key={option.value}
