@@ -1,4 +1,6 @@
 import { createContext, useContext, useEffect, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { FiChevronDown, FiChevronUp } from 'react-icons/fi';
 import { Link, useLocation } from 'react-router-dom';
 import { advanceTutorial, initialTutorial, readTutorial, samples, tutorialKey, tutorialSteps } from './tutorialState';
 import GuidedWalkthrough from './GuidedWalkthrough';
@@ -56,8 +58,8 @@ function SampleLinks({ sourceIndexes }) {
       const sample = samples[index];
       return <li key={sample.id} className="flex flex-wrap items-center gap-2">
         <span>{sample.name}</span>
-        <a className="text-teal-700 underline" href={`https://drive.google.com/uc?export=download&id=${sample.id}`} target="_blank" rel="noopener noreferrer">Download</a>
-        <a className="text-teal-700 underline" href={`https://drive.google.com/file/d/${sample.id}/view`} target="_blank" rel="noopener noreferrer">Open in Drive</a>
+        <a className="text-teal-700 dark:text-teal-300 underline" href={`https://drive.google.com/uc?export=download&id=${sample.id}`} target="_blank" rel="noopener noreferrer">Download</a>
+        <a className="text-teal-700 dark:text-teal-300 underline" href={`https://drive.google.com/file/d/${sample.id}/view`} target="_blank" rel="noopener noreferrer">Open in Drive</a>
       </li>;
     })}
   </ul>;
@@ -66,19 +68,23 @@ function SampleLinks({ sourceIndexes }) {
 export function TutorialPanel({ detail, action, actionLabel, children }) {
   const { state, disable, walkthroughVisible, showWalkthrough, pauseWalkthrough } = useTutorial();
   const location = useLocation();
+  const [collapsed, setCollapsed] = useState(false);
   if (!state.enabled) return null;
+  const expanded = walkthroughVisible || !collapsed;
   const currentStep = tutorialSteps[state.step];
-  return <section data-tutorial="panel" aria-label="Guided tutorial" className="mb-6 rounded-xl border border-teal-300 bg-teal-50 p-4 text-gray-900 shadow-sm dark:border-teal-700 dark:bg-gray-800 dark:text-gray-100">
+  return createPortal(<section data-tutorial="panel" aria-label="Guided tutorial" className="tutorial-floating-panel rounded-2xl border border-teal-200 bg-white p-4 text-gray-900 shadow-xl dark:border-teal-800 dark:bg-gray-800 dark:text-gray-100">
     <div className="flex flex-wrap items-start justify-between gap-3">
       <div>
         <p className="text-sm text-teal-800 dark:text-teal-300">Guided tutorial · {state.step < 6 ? `Step ${state.step + 1} of 6` : 'Complete'}</p>
-        <h2 className="text-lg font-semibold" tabIndex="-1">{currentStep || 'Both tasks complete'}</h2>
+        <h2 className="text-base font-semibold" tabIndex="-1">{currentStep || 'Both tasks complete'}</h2>
       </div>
-      <div className="flex flex-wrap gap-3 text-sm">
-        <button type="button" onClick={walkthroughVisible ? pauseWalkthrough : showWalkthrough} className="underline">{walkthroughVisible ? 'Pause walkthrough' : 'Resume walkthrough'}</button>
-        <button type="button" onClick={disable} className="underline">Turn off tutorial</button>
-      </div>
+      <button type="button" aria-label={expanded ? 'Minimize tutorial panel' : 'Expand tutorial panel'} aria-expanded={expanded} aria-controls="tutorial-panel-details" onClick={() => { if (expanded) pauseWalkthrough(); setCollapsed(expanded); }} className="rounded-lg p-2 text-gray-500 hover:bg-gray-100 dark:text-gray-300 dark:hover:bg-gray-700 focus-visible:outline-teal-500">{expanded ? <FiChevronDown /> : <FiChevronUp />}</button>
     </div>
+    <div className="mt-3 flex flex-wrap items-center gap-2 text-sm">
+      <button type="button" onClick={walkthroughVisible ? pauseWalkthrough : showWalkthrough} className="rounded-lg bg-[#2D8A8A] px-3 py-2 font-medium text-white hover:bg-[#236b6b] focus-visible:outline-teal-500">{walkthroughVisible ? 'Pause walkthrough' : 'Resume walkthrough'}</button>
+      <button type="button" onClick={disable} className="rounded-lg px-3 py-2 text-gray-600 hover:bg-gray-100 dark:text-gray-300 dark:hover:bg-gray-700 focus-visible:outline-teal-500">Turn off tutorial</button>
+    </div>
+    <div id="tutorial-panel-details" hidden={!expanded} className="mt-3 border-t border-gray-200 pt-1 dark:border-gray-700">
     {state.step === 6 ? <p className="mt-2">You’ve completed both tasks. Please return to the research team for the next step.</p> : <>
       {detail && <p className="mt-2 text-sm">{detail}</p>}
       {location.pathname !== tutorialDestination(state) && <Link className="mt-3 inline-block rounded bg-teal-700 px-4 py-2 text-white" to={tutorialDestination(state)}>Go to current task</Link>}
@@ -89,7 +95,8 @@ export function TutorialPanel({ detail, action, actionLabel, children }) {
       {action && <div className="mt-3">{typeof action === 'string' ? <Link className="inline-block rounded bg-teal-700 px-4 py-2 text-white" to={action}>{actionLabel}</Link> : <button type="button" className="rounded bg-teal-700 px-4 py-2 text-white disabled:opacity-50" onClick={action} disabled={!actionLabel}>{actionLabel}</button>}</div>}
       <nav aria-label="Tutorial workflow" className="mt-3"><ol className="flex flex-wrap gap-x-5 gap-y-2 text-xs">{tutorialSteps.map((step, index) => <li key={step} className={index === state.step ? 'font-bold text-teal-800 dark:text-teal-300' : ''} aria-current={index === state.step ? 'step' : undefined}>{index <= state.step ? <Link className="underline" to={tutorialDestination(state, index)}>{index + 1}. {step}</Link> : <span>{index + 1}. {step}</span>}</li>)}</ol></nav>
     </>}
-  </section>;
+    </div>
+  </section>, document.body);
 }
 
 export function TutorialDashboard() {

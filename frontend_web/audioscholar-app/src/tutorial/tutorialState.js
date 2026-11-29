@@ -1,6 +1,6 @@
 export const tutorialSteps = [
   'Upload One Lecture',
-  'Wait for processing',
+  'Wait for Processing',
   'Review Audio Quality',
   'Review Output and Warnings',
   'Upload Three Related Sources',
