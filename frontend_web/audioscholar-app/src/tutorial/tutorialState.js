@@ -1,10 +1,10 @@
 export const tutorialSteps = [
-  'Upload one lecture',
+  'Upload One Lecture',
   'Wait for processing',
-  'Review audio quality',
-  'Review output and warnings',
-  'Upload three related sources',
-  'Review merged output',
+  'Review Audio Quality',
+  'Review Output and Warnings',
+  'Upload Three Related Sources',
+  'Review Merged Output',
 ];
 
 export const samples = [
