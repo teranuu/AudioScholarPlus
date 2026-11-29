@@ -286,6 +286,30 @@ class MultiSourceJobServiceTest {
 	}
 
 	@Test
+	void jobDetailsRestorePerSourceReportsWithoutExposingStorageOrFailureDetails() throws Exception {
+		ProcessingHarness harness = processingHarness(true);
+		Map<String, Object> report = Map.of("status", "ALL_CLEAR", "analysisStatus", "COMPLETED", "issues", List.of(),
+				"failureDetail", "internal path");
+		Map<String, Object> media = Map.of("sourceFileId", "audio-a", "sourceKind", "MEDIA", "sourceLabel", "Source A",
+				"qualityReport", report, "storageObjectId", "private-object");
+		Map<String, Object> document = Map.of("sourceFileId", "doc-b", "sourceKind", "DOCUMENT", "qualityReport",
+				report);
+		when(harness.sourceFiles.findByJobId("job-1")).thenReturn(List.of(media, document));
+		for (String status : List.of("COMPLETE", "INCOMPLETE", "FAILED", "PROCESSING")) {
+			when(harness.repository.findById("job-1")).thenReturn(Map.of("jobId", "job-1", "status", status,
+					"sourceFiles", List.of(Map.of("sourceFileId", "audio-a", "sourceKind", "MEDIA"))));
+			List<?> sources = (List<?>) harness.service.getJobMapForClient("job-1").get("sourceFiles");
+			Map<?, ?> audio = (Map<?, ?>) sources.get(0);
+			assertEquals("audio-a", audio.get("sourceFileId"));
+			assertEquals("ALL_CLEAR", ((Map<?, ?>) audio.get("qualityReport")).get("status"));
+			assertTrue(!audio.containsKey("storageObjectId"));
+			assertTrue(!((Map<?, ?>) audio.get("qualityReport")).containsKey("failureDetail"));
+			assertTrue(!((Map<?, ?>) sources.get(1)).containsKey("qualityReport"));
+		}
+		assertTrue(report.containsKey("failureDetail"));
+	}
+
+	@Test
 	void keyPointWithoutAttributionCannotPublishComplete() throws Exception {
 		ProcessingHarness harness = processingHarness(true);
 		when(harness.semantic.evaluate(any(), any())).thenAnswer(invocation -> {

@@ -6,6 +6,7 @@ import { Header } from '../Home/HomePage';
 import ReactMarkdown from 'react-markdown';
 import { TutorialPanel, useTutorial } from '../../tutorial/Tutorial';
 import { readTutorial } from '../../tutorial/tutorialState';
+import MultiSourceQualityReports from './MultiSourceQualityReports';
 
 const OUTPUT_TYPES = [
   { value: 'NOTES', title: 'Notes', description: 'Detailed lecture notes from every source.' },
@@ -619,6 +620,7 @@ const MultiSourceUploadScreen = () => {
               </button>
             </form>
 
+            <MultiSourceQualityReports job={job} />
             <MergedSummaryScreen key={job?.jobId} job={job} />
 
             {recentJobs.length > 0 && (

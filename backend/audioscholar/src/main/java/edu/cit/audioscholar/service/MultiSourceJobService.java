@@ -360,9 +360,12 @@ public class MultiSourceJobService {
 								source.getStorageObjectId(), "attempt", job.getProcessingAttempts()));
 				stage = "SOURCE_TRANSCRIPTION";
 				SourceKind kind = SourceKind.valueOf(source.getSourceKind());
-				if (kind == SourceKind.MEDIA)
+				if (kind == SourceKind.MEDIA) {
 					source.setQualityReport(qualityReportService.analyzeAndSave(source.getSourceFileId(), local, jobId,
 							"MULTI_SOURCE", job.getClientSource(), "multiSourceJobs"));
+					// Keep the assessment readable even if transcription fails or is deferred.
+					sourceFileService.save(source);
+				}
 				if (kind == SourceKind.DOCUMENT && job.getDocumentExtractionStartedAt() == null) {
 					job.setDocumentExtractionStartedAt(new Date());
 					if (!saveWorkerProgress(job))
@@ -625,6 +628,14 @@ public class MultiSourceJobService {
 
 	public Map<String, Object> getJobMapForClient(String jobId) {
 		Map<String, Object> result = clientView(multiSourceJobRepository.findById(jobId));
+		if (result != null) {
+			// Load reports from source records, never duplicate them into the job document.
+			List<Map<String, Object>> sources = sourceFileService.findByJobId(jobId);
+			if (!sources.isEmpty()) {
+				Map<String, Object> sourceView = clientView(Map.of("sourceFiles", sources));
+				result.put("sourceFiles", sourceView.get("sourceFiles"));
+			}
+		}
 		if (result != null && (ProcessingStatus.COMPLETE.name().equals(result.get("status"))
 				|| ProcessingStatus.INCOMPLETE.name().equals(result.get("status")))) {
 			Map<String, Object> merged = mergedSummaryRepository.getByJobId(jobId);
@@ -668,6 +679,15 @@ public class MultiSourceJobService {
 						"fileSize", "durationSeconds", "uploadStatus", "uploadCompletedAt", "transcriptionCompletedAt"))
 					if (source.containsKey(key))
 						item.put(key, source.get(key));
+				if ("MEDIA".equals(source.get("sourceKind"))
+						&& source.get("qualityReport") instanceof Map<?, ?> report) {
+					Map<String, Object> publicReport = new HashMap<>();
+					for (String key : List.of("reportId", "recordingId", "attemptId", "status", "analysisStatus",
+							"analysisMode", "coverageRatio", "issues", "failureCode"))
+						if (report.containsKey(key))
+							publicReport.put(key, report.get(key));
+					item.put("qualityReport", publicReport);
+				}
 				compact.add(item);
 			}
 			result.put("sourceFiles", compact);
