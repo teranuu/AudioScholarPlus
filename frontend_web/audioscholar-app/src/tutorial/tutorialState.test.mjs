@@ -1,6 +1,36 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { advanceTutorial, initialTutorial, readTutorial, tutorialKey } from './tutorialState.js';
+import { advanceTutorial, initialTutorial, readTutorial, returnToTutorialStep, tutorialKey, tutorialProgress } from './tutorialState.js';
+
+test('previous stages preserve source identities and allow returning to reached stages', () => {
+  const completed = { ...initialTutorial, enabled: true, step: 6, furthestStep: 6, recordingId: 'r1', jobId: 'j1' };
+  const previous = returnToTutorialStep(completed, 5);
+  assert.equal(previous.step, 5);
+  assert.equal(previous.jobId, 'j1');
+  const processing = returnToTutorialStep(previous, 1);
+  assert.equal(processing.recordingId, 'r1');
+  assert.equal(tutorialProgress(processing), 6);
+  assert.equal(advanceTutorial(processing, { type: 'singleReady', recordingId: 'r1' }), processing,
+    'completed processing must not immediately bounce users out of a revisited step');
+  assert.equal(returnToTutorialStep(processing, 6).step, 6);
+});
+
+test('workflow navigation cannot unlock unreached stages or go before the first step', () => {
+  const current = { ...initialTutorial, enabled: true, step: 2, furthestStep: 2, recordingId: 'r1' };
+  for (const step of [-1, 3, 7, 1.5]) assert.equal(returnToTutorialStep(current, step), current);
+  assert.equal(returnToTutorialStep({ ...current, enabled: false }, 0).step, 2);
+});
+
+test('new submissions invalidate downstream tutorial progress without deleting any output', () => {
+  const revisited = { ...initialTutorial, enabled: true, step: 0, furthestStep: 6, recordingId: 'old', jobId: 'old-job' };
+  const submitted = advanceTutorial(revisited, { type: 'singleSubmitted', recordingId: 'new' });
+  assert.equal(submitted.furthestStep, 1);
+  assert.equal(submitted.jobId, null);
+  assert.equal(revisited.jobId, 'old-job');
+  assert.deepEqual({ ...initialTutorial, enabled: true }, {
+    enabled: true, dismissed: false, step: 0, furthestStep: 0, recordingId: null, jobId: null,
+  });
+});
 
 test('the guided sequence follows only its submitted recording and job', () => {
   let state = { ...initialTutorial, enabled: true };
@@ -26,6 +56,7 @@ test('saved progress is isolated per account and ignores damaged entries', () =>
   entries.set(tutorialKey('user-1'), JSON.stringify({ enabled: true, step: 3, recordingId: 'recording-1' }));
   entries.set(tutorialKey('user-2'), '{broken');
   assert.equal(readTutorial('user-1').step, 3);
+  assert.equal(readTutorial('user-1').furthestStep, 3);
   assert.equal(readTutorial('user-2').step, 0);
   assert.equal(readTutorial(null).enabled, false);
 });

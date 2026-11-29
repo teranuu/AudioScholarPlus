@@ -43,7 +43,7 @@ export function walkthroughSteps(state, pathname) {
       submit(multi ? 'multi-submit' : 'single-submit'),
     ];
   }
-  if (state.step === 1) return [action(target('panel'), 'Processing your lecture', 'Wait for the submitted recording to finish. The guide continues when its output is ready. You can pause and return later.', { allowPageInteraction: true })];
+  if (state.step === 1) return [action(target('panel'), 'Processing your lecture', 'Wait for the submitted recording to finish. If you are revisiting this completed stage, select Continue workflow. You can pause and return later.', { allowPageInteraction: true })];
   if (state.step === 2 || state.step === 3) {
     return [
       action(target('summary-tab'), 'Open the Summary tab', 'Click Summary to view the generated output and recording quality report.', { advanceOn: 'click' }),
