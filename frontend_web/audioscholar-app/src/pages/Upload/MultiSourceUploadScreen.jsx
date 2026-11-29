@@ -88,6 +88,10 @@ const SourceFileList = ({ files, kind, offset = 0, loading, onRemove }) => (
 
 const MultiSourceFilePicker = ({ label, supportedLabel, disabled, onPick, children }) => (
   <div
+    role="button"
+    tabIndex={disabled ? -1 : 0}
+    aria-disabled={disabled}
+    onKeyDown={(event) => { if (!disabled && (event.key === 'Enter' || event.key === ' ')) { event.preventDefault(); onPick(); } }}
     onClick={onPick}
     className={`border-2 border-dashed border-gray-300 dark:border-gray-600 rounded-lg p-6 text-center transition-colors duration-200 ${disabled ? 'opacity-60 cursor-not-allowed bg-gray-100 dark:bg-gray-700' : 'cursor-pointer hover:bg-gray-100 dark:hover:bg-gray-700 hover:border-teal-400 dark:hover:border-teal-400'}`}
   >
@@ -522,7 +526,7 @@ const MultiSourceUploadScreen = () => {
       <Header />
       <main className="flex-grow flex flex-col items-center justify-center py-12 bg-gray-50 dark:bg-gray-900 transition-colors duration-200">
         <div className="w-full max-w-5xl px-4"><TutorialPanel detail={tutorial.state.step === 4 ? 'Add both audio or video files and the slides to the same upload. Confirm that three files appear, choose Notes or Study Material, and submit once.' : guidedJob ? `Your tutorial job is ${guidedJob.status}. ${guidedJob.status === 'INCOMPLETE' ? 'Inspect the partial result. A complete result is required to finish.' : ''}` : 'Your submitted job will appear here when its status loads.'}>
-          {tutorial.state.step === 5 && guidedJob?.jobId && job?.jobId !== guidedJob.jobId && <button type="button" className="mt-3 rounded bg-teal-700 px-4 py-2 text-white" onClick={() => setJob(guidedJob)}>Open tutorial job</button>}
+          {tutorial.state.step === 5 && guidedJob?.jobId && job?.jobId !== guidedJob.jobId && <button type="button" className="mt-3 rounded bg-teal-700 px-4 py-2 text-white" onClick={() => openRecentJob(guidedJob)}>Open tutorial job</button>}
           {tutorial.state.step === 5 && guidedJob?.status === 'COMPLETE' && job?.jobId === guidedJob.jobId && job.mergedSummary && <button type="button" className="mt-3 rounded bg-teal-700 px-4 py-2 text-white" onClick={() => tutorial.advance({ type: 'mergedReviewed', jobId: job.jobId, status: job.status })}>Finish tutorial</button>}
           {tutorial.state.step === 5 && (guidedJob?.status === 'FAILED' || guidedJob?.status === 'INCOMPLETE') && <button type="button" className="mt-3 ml-3 underline" onClick={() => { setJob(null); tutorial.retryMulti(); }}>Try a new three-source job</button>}
         </TutorialPanel></div>
@@ -557,7 +561,7 @@ const MultiSourceUploadScreen = () => {
               disabled={loading || hasActiveJob}
             />
 
-            <div className="mb-4">
+            <div data-tutorial="multi-media" data-tutorial-ready={mediaFiles.length === 2} className="mb-4">
               <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1 font-semibold">Audio/Video Sources</label>
               <MultiSourceFilePicker
                 label="Click to select audio or video files"
@@ -569,7 +573,7 @@ const MultiSourceUploadScreen = () => {
               {mediaError && <p className="mt-2 text-sm text-red-600 dark:text-red-400">{mediaError}</p>}
             </div>
 
-            <div className="mb-6">
+            <div data-tutorial="multi-documents" data-tutorial-ready={documentFiles.length === 1} className="mb-6">
               <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1 font-semibold">Document Sources</label>
               <MultiSourceFilePicker
                 label="Click to select document files"
@@ -583,7 +587,7 @@ const MultiSourceUploadScreen = () => {
 
             <form onSubmit={submit} className="space-y-6 border-t border-gray-200 dark:border-gray-700 pt-6">
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                <input className="w-full px-4 py-2 border border-gray-300 dark:border-gray-600 rounded-lg dark:bg-gray-700 dark:text-white" placeholder="Merged summary title" value={title} onChange={(e) => setTitle(e.target.value)} disabled={loading || hasActiveJob} />
+                <input className="w-full px-4 py-2 border border-gray-300 dark:border-gray-600 rounded-lg dark:bg-gray-700 dark:text-white" data-tutorial="multi-title" placeholder="Merged summary title" value={title} onChange={(e) => setTitle(e.target.value)} disabled={loading || hasActiveJob} />
                 <input className="w-full px-4 py-2 border border-gray-300 dark:border-gray-600 rounded-lg dark:bg-gray-700 dark:text-white" placeholder="Description (optional)" value={description} onChange={(e) => setDescription(e.target.value)} disabled={loading || hasActiveJob} />
               </div>
 
@@ -592,12 +596,13 @@ const MultiSourceUploadScreen = () => {
                   <label className="block text-sm font-bold text-gray-700 dark:text-gray-300">Output Type</label>
                   <span className="text-xs text-gray-500 dark:text-gray-400">Required</span>
                 </div>
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                <div data-tutorial="multi-output" data-tutorial-ready={Boolean(outputType)} className="grid grid-cols-1 md:grid-cols-3 gap-3">
                   {OUTPUT_TYPES.map((option) => (
                     <button
                       key={option.value}
                       type="button"
                       onClick={() => setOutputType(option.value)}
+                      aria-pressed={outputType === option.value}
                       className={`text-left border rounded-lg p-4 transition ${outputType === option.value ? 'border-teal-500 bg-teal-50 dark:bg-teal-900/20 ring-2 ring-teal-200' : 'border-gray-200 dark:border-gray-600 hover:border-teal-300'}`}
                       disabled={loading || hasActiveJob}
                     >
@@ -615,13 +620,16 @@ const MultiSourceUploadScreen = () => {
 				{polling && <p className="text-sm text-teal-700 dark:text-teal-300 text-center flex items-center justify-center gap-1"><FiLoader className="animate-spin" /> Checking processing status...</p>}
               </div>
 
-			  <button type="submit" disabled={loading || hasActiveJob || sourceCount < 2 || !title.trim() || !outputType} className="w-full bg-[#2D8A8A] text-white py-3 px-4 rounded-lg font-medium flex items-center justify-center gap-2 disabled:opacity-50">
+			  <button data-tutorial="multi-submit" type="submit" disabled={loading || hasActiveJob || sourceCount < 2 || !title.trim() || !outputType} className="w-full bg-[#2D8A8A] text-white py-3 px-4 rounded-lg font-medium flex items-center justify-center gap-2 disabled:opacity-50">
                 {loading ? <><FiLoader className="animate-spin" /> Processing sources...</> : <><FiUpload /> Upload and Merge</>}
               </button>
             </form>
 
-            <MultiSourceQualityReports job={job} />
-            <MergedSummaryScreen key={job?.jobId} job={job} />
+            <div data-tutorial="multi-result" data-tutorial-ready={job?.jobId === tutorial.state.jobId && job?.status === 'COMPLETE' && Boolean(job?.mergedSummary)}>
+            {tutorial.state.enabled && tutorial.state.step === 5 && <p role="status" className="mt-6 text-sm text-teal-700 dark:text-teal-300">{job?.jobId === tutorial.state.jobId ? `Tutorial job: ${job.status}. Review its results below when ready.` : 'Open your submitted tutorial job using the tutorial panel or Recent jobs.'}</p>}
+            <div data-tutorial="multi-quality"><MultiSourceQualityReports job={job} /></div>
+            <div data-tutorial="merged-output"><MergedSummaryScreen key={job?.jobId} job={job} /></div>
+            </div>
 
             {recentJobs.length > 0 && (
               <section className="mt-8 border-t border-gray-200 dark:border-gray-700 pt-6">

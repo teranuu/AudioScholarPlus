@@ -1110,8 +1110,7 @@ const SummaryDetailScreen = () => {
   const audioDownloadUrl = audioObjectUrl || recordingData.storageUrl || recordingData.audioUrl;
   const audioSrcToPlay = audioObjectUrl;
   const guidedRecording = tutorial.state.recordingId === recordingData.recordingId;
-  const qualityReport = summaryData?.qualityReport || recordingData.qualityReport;
-  const reportReady = Boolean(summaryData && qualityReport && qualityReport.status !== 'UNAVAILABLE' && (qualityReport.status === 'ALL_CLEAR' || qualityReport.issues?.length));
+  const reportReady = Boolean(summaryData);
   const playAt = (time) => {
     const player = document.getElementById('tutorial-recording-player');
     if (!player) return;
@@ -1340,6 +1339,7 @@ const SummaryDetailScreen = () => {
           <div className="mb-6 border-b border-gray-300">
             <nav className="-mb-px flex space-x-8" aria-label="Tabs">
               <button
+                data-tutorial="summary-tab"
                 onClick={() => setActiveTab('summary')}
                 className={`whitespace-nowrap pb-4 px-1 border-b-2 font-medium text-sm transition-colors duration-150 ease-in-out ${activeTab === 'summary'
                   ? 'border-teal-500 text-teal-600'
