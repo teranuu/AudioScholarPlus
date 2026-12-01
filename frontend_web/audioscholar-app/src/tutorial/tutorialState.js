@@ -46,6 +46,10 @@ export function readTutorial(userId) {
 }
 
 export function advanceTutorial(state, event) {
+  if (event.type === 'singleCancelled' && event.recordingId && event.recordingId === state.recordingId)
+    return { ...initialTutorial, enabled: state.enabled, dismissed: state.dismissed };
+  if (event.type === 'multiCancelled' && event.jobId && event.jobId === state.jobId)
+    return { ...state, step: 4, furthestStep: 4, jobId: null };
   if (!state.enabled) return state;
   if (event.type === 'singleSubmitted' && state.step === 0 && event.recordingId) {
     return { ...state, step: 1, furthestStep: 1, recordingId: event.recordingId, jobId: null };

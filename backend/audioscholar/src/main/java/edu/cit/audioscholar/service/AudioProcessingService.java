@@ -104,6 +104,14 @@ public class AudioProcessingService {
 			@Nullable String title, @Nullable String description, String outputType, String userId, String clientHeader)
 			throws IOException, InvalidAudioFileException, FirestoreInteractionException {
 
+		return queueFilesForUpload(audioFile, powerpointFile, title, description, outputType, userId, clientHeader,
+				null);
+	}
+
+	public AudioMetadata queueFilesForUpload(MultipartFile audioFile, @Nullable MultipartFile powerpointFile,
+			@Nullable String title, @Nullable String description, String outputType, String userId, String clientHeader,
+			String uploadKey) throws IOException {
+
 		log.info("Queueing files for upload: Audio: {}, PowerPoint: {}, Title: {}, User: {}",
 				audioFile.getOriginalFilename(),
 				(powerpointFile != null ? powerpointFile.getOriginalFilename() : "N/A"), title, userId);
@@ -150,7 +158,9 @@ public class AudioProcessingService {
 				log.info("PowerPoint file saved temporarily to: {}", tempPptxPath.toAbsolutePath());
 			}
 
-			String metadataId = UUID.randomUUID().toString();
+			String metadataId = StringUtils.hasText(uploadKey)
+					? UploadIdentity.id("single-source", userId, uploadKey)
+					: UUID.randomUUID().toString();
 			log.info("Generated metadataId: {} for upload by user {}", metadataId, userId);
 
 			initialMetadata = new AudioMetadata();
@@ -393,6 +403,7 @@ public class AudioProcessingService {
 	public boolean deleteAudioMetadata(String metadataId) {
 		log.info("Initiating cascading delete for AudioMetadata ID: {}", metadataId);
 		AudioMetadata metadata = null;
+		boolean cleanupFailed = false;
 		try {
 			metadata = getAudioMetadataById(metadataId);
 
@@ -400,6 +411,9 @@ public class AudioProcessingService {
 				log.warn("AudioMetadata not found for ID: {}. Cannot perform deletion.", metadataId);
 				return false;
 			}
+
+			firebaseService.markProcessingCancelled(firebaseService.getAudioMetadataCollectionName(), metadataId,
+					metadata.getUserId(), true, true);
 
 			String nhostFileId = metadata.getNhostFileId();
 			String recordingId = metadata.getRecordingId();
@@ -411,6 +425,7 @@ public class AudioProcessingService {
 					storageService.deleteFile(nhostFileId);
 					log.info("Successfully requested deletion of Nhost file ID: {}", nhostFileId);
 				} catch (Exception e) {
+					cleanupFailed = true;
 					log.error("Failed to delete Nhost file ID {} for metadata {}. Error: {}", nhostFileId, metadataId,
 							e.getMessage());
 				}
@@ -426,6 +441,7 @@ public class AudioProcessingService {
 					storageService.deleteFile(nhostPptxFileId);
 					log.info("Successfully requested deletion of PowerPoint Nhost file ID: {}", nhostPptxFileId);
 				} catch (Exception e) {
+					cleanupFailed = true;
 					log.error("Failed to delete PowerPoint Nhost file ID {} for metadata {}. Error: {}",
 							nhostPptxFileId, metadataId, e.getMessage());
 				}
@@ -442,6 +458,7 @@ public class AudioProcessingService {
 					log.info("Successfully requested deletion of generated PDF Nhost file ID: {}",
 							generatedPdfNhostFileId);
 				} catch (Exception e) {
+					cleanupFailed = true;
 					log.error("Failed to delete generated PDF Nhost file ID {} for metadata {}. Error: {}",
 							generatedPdfNhostFileId, metadataId, e.getMessage());
 				}
@@ -458,6 +475,7 @@ public class AudioProcessingService {
 					log.info("Successfully initiated deletion for Learning Recommendations for Recording ID: {}",
 							recordingId);
 				} catch (Exception e) {
+					cleanupFailed = true;
 					log.error(
 							"Failed to delete Learning Recommendations for Recording ID {} for metadata {}. Error: {}",
 							recordingId, metadataId, e.getMessage());
@@ -470,6 +488,7 @@ public class AudioProcessingService {
 					recordingService.deleteRecording(recordingId);
 					log.info("Successfully initiated deletion for Recording ID: {}", recordingId);
 				} catch (Exception e) {
+					cleanupFailed = true;
 					log.error(
 							"Failed to delete Recording ID {} (and potentially related data) for metadata {}. Error: {}",
 							recordingId, metadataId, e.getMessage());
@@ -479,6 +498,9 @@ public class AudioProcessingService {
 						"No RecordingId found in metadata {}. Cannot delete associated Recording, Summary, or Recommendations.",
 						metadataId);
 			}
+
+			if (cleanupFailed)
+				return false;
 
 			log.info("Attempting to delete AudioMetadata document ID: {}", metadataId);
 			firebaseService.deleteData(firebaseService.getAudioMetadataCollectionName(), metadataId);

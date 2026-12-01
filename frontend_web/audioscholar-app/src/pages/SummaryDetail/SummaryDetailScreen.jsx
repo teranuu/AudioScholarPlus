@@ -1,4 +1,5 @@
 import QualityReportSection from '../../components/QualityReport/QualityReportSection';
+import { cancelProcessing } from '../../services/processingCancellation';
 import axios from 'axios';
 import React, { useEffect, useRef, useState } from 'react';
 import { useParams, useNavigate, Link } from 'react-router-dom';
@@ -444,6 +445,23 @@ const SummaryDetailScreen = () => {
   const [error, setError] = useState(null);
   const [retryError, setRetryError] = useState(null);
   const [retryingProcessing, setRetryingProcessing] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
+  const [cancelError, setCancelError] = useState('');
+
+  const cancelRecording = async () => {
+    if (cancelling) return;
+    setCancelling(true);
+    setCancelError('');
+    try {
+      await cancelProcessing({ kind: 'single-source', id: recordingData.id || recordingData.recordingId });
+      tutorial.advance({ type: 'singleCancelled', recordingId: recordingData.recordingId });
+      navigate('/recordings', { replace: true });
+    } catch (error) {
+      setCancelError(error.message);
+    } finally {
+      setCancelling(false);
+    }
+  };
 
   const [summaryData, setSummaryData] = useState(null);
   const [summaryLoading, setSummaryLoading] = useState(false);
@@ -1160,10 +1178,12 @@ const SummaryDetailScreen = () => {
               </div>
 
               <div className="flex space-x-3 mt-4 md:mt-0 flex-shrink-0">
+                {(isActiveProcessingStatus(recordingData.status) || canRetryProcessingStatus(recordingData.status?.toUpperCase())) && <button type="button" disabled={cancelling || retryingProcessing} onClick={cancelRecording} className="rounded-md bg-white px-4 py-2 text-sm font-medium text-red-700 disabled:opacity-50">{cancelling ? 'Cancelling and deleting…' : 'Cancel processing and delete'}</button>}
+                {cancelError && <p role="alert" className="text-sm text-white">{cancelError}</p>}
                 {canRetryProcessing(recordingData) && (
                   <button
                     onClick={handleRetryProcessing}
-                    disabled={retryingProcessing}
+                    disabled={retryingProcessing || cancelling}
                     className="inline-flex items-center bg-white text-teal-700 font-medium py-2 px-4 rounded-md text-sm transition-all duration-200 ease-in-out shadow hover:shadow-md hover:bg-gray-50 transform hover:-translate-y-0.5 disabled:opacity-60 disabled:cursor-wait"
                     title="Retry processing"
                   >

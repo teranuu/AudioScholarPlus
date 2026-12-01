@@ -15,6 +15,16 @@ class RobustTaskExecutorTest {
 	private final RobustTaskExecutor executor = new RobustTaskExecutor(3, 0, 0);
 
 	@Test
+	void cancelledWorkIsNeverRetried() {
+		AtomicInteger attempts = new AtomicInteger();
+		assertThrows(RuntimeException.class, () -> executor.executeWithInfiniteRetry("recording", "save", () -> {
+			attempts.incrementAndGet();
+			throw new RuntimeException(new java.util.concurrent.CancellationException());
+		}));
+		assertEquals(1, attempts.get());
+	}
+
+	@Test
 	void boundedRetryReturnsAfterTransientFailure() {
 		AtomicInteger attempts = new AtomicInteger();
 

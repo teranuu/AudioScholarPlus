@@ -37,6 +37,9 @@ public class ProcessingStageClaimService {
 				if (!snapshot.exists()) {
 					return ClaimResult.notFound();
 				}
+				if (transaction.get(firestore.collection("processingCancellations").document(metadataId)).get()
+						.exists())
+					return ClaimResult.notFound();
 				AudioMetadata metadata = AudioMetadata.fromMap(snapshot.getData());
 				if (metadata == null) {
 					return ClaimResult.notFound();

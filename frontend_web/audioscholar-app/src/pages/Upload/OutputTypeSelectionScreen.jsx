@@ -1,3 +1,4 @@
+import { cancelProcessing } from '../../services/processingCancellation';
 import { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { API_BASE_URL } from '../../services/authService';
@@ -73,6 +74,37 @@ const OutputTypeSelectionScreen = () => {
   const [loading, setLoading] = useState(false);
   const [audioPreviewUrl, setAudioPreviewUrl] = useState(null);
   const [success, setSuccess] = useState(null);
+  const [cancelling, setCancelling] = useState(false);
+  const [submittedId, setSubmittedId] = useState(null);
+  const uploadRef = useRef(null);
+
+  const cancelUpload = async () => {
+    const request = uploadRef.current;
+    if (cancelling || (!request && !submittedId)) return;
+    if (request) request.cancelRequested = true;
+    setCancelling(true);
+    setError('');
+    try {
+      await cancelProcessing({ kind: 'single-source', uploadKey: request?.key, id: submittedId });
+      request?.controller.abort();
+      uploadRef.current = null;
+      setSubmittedId(null);
+      setLoading(false);
+      setSuccess('Upload and unfinished processing cancelled and deleted.');
+      tutorial.advance({ type: 'singleCancelled', recordingId: request?.acceptedId || submittedId });
+    } catch (error) {
+      if (request) request.cancelRequested = false;
+      if (request?.acceptedId) {
+        setSubmittedId(request.acceptedId);
+        tutorial.advance({ type: 'singleSubmitted', recordingId: request.acceptedId });
+      }
+      if (request?.finished) setLoading(false);
+      setError(error.message);
+    } finally {
+      setCancelling(false);
+    }
+  };
+
   const navigate = useNavigate();
   const tutorial = useTutorial();
   const audioFileInputRef = useRef(null);
@@ -253,6 +285,9 @@ const OutputTypeSelectionScreen = () => {
 
     console.log("Preparing to upload file(s):", selectedAudioFile.name, "with title:", title.trim());
 
+    const request = { controller: new AbortController(), key: crypto.randomUUID(), cancelRequested: false };
+    uploadRef.current = request;
+    setSubmittedId(null);
     try {
       const UPLOAD_URL = `${API_BASE_URL}api/audio/upload`;
       console.log(`Attempting to upload to: ${UPLOAD_URL}`);
@@ -262,10 +297,13 @@ const OutputTypeSelectionScreen = () => {
         headers: {
           'Authorization': `Bearer ${AuthToken}`,
           'X-AudioScholar-Client': 'WEB',
+          'X-Upload-Key': request.key,
         },
         body: formData,
+        signal: request.controller.signal,
       });
 
+      if (uploadRef.current !== request) return;
       if (!response.ok) {
         let errorMsg = `Upload failed with status: ${response.status}`;
         try {
@@ -287,6 +325,9 @@ const OutputTypeSelectionScreen = () => {
 
       } else {
         const result = await response.json();
+        request.acceptedId = result.id;
+        if (request.cancelRequested || uploadRef.current !== request) return;
+        setSubmittedId(result.id);
         console.log("Upload successful:", result);
         tutorial.advance({ type: 'singleSubmitted', recordingId: result.id });
         setSuccess('File(s) uploaded successfully! Processing has started.');
@@ -298,17 +339,19 @@ const OutputTypeSelectionScreen = () => {
       }
 
     } catch (err) {
+      if (err.name === 'AbortError' || request.cancelRequested || uploadRef.current !== request) return;
       console.error("Error during file upload:", err);
       setError(`An error occurred during upload: ${err.message}`);
       setSuccess(null);
     } finally {
-      setLoading(false);
+      request.finished = true;
+      if (uploadRef.current === request && !request.cancelRequested) setLoading(false);
     }
   };
 
   const outputTypeError = error.toLowerCase().includes('output type') ? error : '';
   const fileError = outputTypeError ? '' : error;
-  const submitDisabled = !selectedAudioFile || loading || !title.trim() || !outputType;
+  const submitDisabled = !selectedAudioFile || loading || cancelling || !title.trim() || !outputType;
 
   return (
     <div className="relative min-h-screen flex flex-col">
@@ -317,6 +360,8 @@ const OutputTypeSelectionScreen = () => {
           <FiLoader className="animate-spin h-10 w-10 text-white mb-3" />
           <p className="text-white text-lg font-medium">Uploading, please wait...</p>
           <p className="text-gray-300 text-sm mt-1">Navigating away may interrupt the upload.</p>
+          <button type="button" disabled={cancelling} onClick={cancelUpload} className="mt-4 rounded-lg bg-white px-4 py-2 font-medium text-red-700 disabled:opacity-50">{cancelling ? 'Cancelling and deleting…' : 'Cancel upload and delete'}</button>
+          {error && <p role="alert" className="mt-3 max-w-md text-center text-white">{error}</p>}
         </div>
       )}
 
@@ -430,6 +475,10 @@ const OutputTypeSelectionScreen = () => {
                {pptxError && <p className="mt-2 text-sm text-red-600 dark:text-red-400">{pptxError}</p>}
             </div>
 
+            {(submittedId || (!loading && uploadRef.current && error)) && <div className="mb-4 rounded-lg border border-teal-200 p-4 text-sm dark:text-gray-100">
+              {submittedId && <Link className="text-teal-700 dark:text-teal-300 underline mr-4" to={`/recordings/${submittedId}`}>View processing status</Link>}
+              <button type="button" disabled={cancelling} onClick={cancelUpload} className="text-red-600 dark:text-red-300 underline disabled:opacity-50">{cancelling ? 'Cancelling and deleting…' : 'Cancel processing and delete'}</button>
+            </div>}
             <form onSubmit={handleFileUpload} className="space-y-6 border-t border-gray-200 dark:border-gray-700 pt-6">
               <div>
                 <label htmlFor="audio-title" className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">

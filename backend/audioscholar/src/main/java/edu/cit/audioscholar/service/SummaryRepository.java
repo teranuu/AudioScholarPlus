@@ -44,10 +44,17 @@ public class SummaryRepository {
 	}
 
 	public void saveKeyPoints(List<SummaryKeyPoint> keyPoints) {
+		saveKeyPoints(keyPoints, null);
+	}
+
+	public void saveKeyPoints(List<SummaryKeyPoint> keyPoints, String recordingId) {
 		Map<String, Object> documents = new LinkedHashMap<>();
 		for (SummaryKeyPoint keyPoint : keyPoints) {
 			if (keyPoint != null && keyPoint.getKeyPointId() != null) {
-				documents.put(keyPoint.getKeyPointId(), keyPoint.toMap());
+				Map<String, Object> row = keyPoint.toMap();
+				if (recordingId != null)
+					row.put("recordingId", recordingId);
+				documents.put(keyPoint.getKeyPointId(), row);
 			}
 		}
 		firebaseService.saveDataBatch(SUMMARY_KEY_POINTS_COLLECTION, documents);

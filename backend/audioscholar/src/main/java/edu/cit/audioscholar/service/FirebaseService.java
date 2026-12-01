@@ -275,8 +275,99 @@ public class FirebaseService {
 		}
 	}
 
+	private boolean guardedCollection(String collection) {
+		return collection.equals(audioMetadataCollectionName)
+				|| java.util.Set
+						.of("recordings", "multiSourceJobs", "sourceFiles", "sourceTranscripts", "transcriptSegments",
+								"summaries", "summaryKeyPoints", "mergedSummaries", "qualityReports")
+						.contains(collection);
+	}
+
+	public boolean isProcessingCancelled(String id) {
+		return getData("processingCancellations", id) != null;
+	}
+
+	public void markProcessingCancelled(String collection, String id, String userId, boolean allowMissing,
+			boolean allowComplete) {
+		try {
+			getFirestore().runTransaction(tx -> {
+				DocumentSnapshot current = tx.get(getFirestore().collection(collection).document(id)).get();
+				DocumentSnapshot cancelled = tx.get(getFirestore().collection("processingCancellations").document(id))
+						.get();
+				if (cancelled.exists() && !userId.equals(cancelled.getString("userId")))
+					throw new SecurityException("You do not own this process.");
+				if (!current.exists() && !allowMissing && !cancelled.exists())
+					throw new IllegalArgumentException("Process not found.");
+				if (current.exists() && !userId.equals(current.getString("userId")))
+					throw new SecurityException("You do not own this process.");
+				if (current.exists() && !allowComplete && ("COMPLETE".equalsIgnoreCase(current.getString("status"))
+						|| "COMPLETED_WITH_WARNINGS".equalsIgnoreCase(current.getString("status"))))
+					throw new IllegalStateException(
+							"Processing already completed. Use the existing delete option instead.");
+				tx.set(getFirestore().collection("processingCancellations").document(id),
+						Map.of("userId", userId, "cancelledAt", Timestamp.now()));
+				return null;
+			}).get();
+		} catch (ExecutionException e) {
+			if (e.getCause() instanceof RuntimeException runtime)
+				throw runtime;
+			throw new FirestoreInteractionException("Could not cancel processing", e);
+		} catch (InterruptedException e) {
+			Thread.currentThread().interrupt();
+			throw new FirestoreInteractionException("Cancellation interrupted", e);
+		}
+	}
+
+	private java.util.Set<String> cancellationIds(String document, Object value) {
+		java.util.Set<String> ids = new java.util.HashSet<>();
+		ids.add(document);
+		Map<?, ?> data = value instanceof edu.cit.audioscholar.model.Summary summary
+				? summary.toMap()
+				: value instanceof Map<?, ?> map ? map : Map.of();
+		for (String key : List.of("recordingId", "jobId", "sourceFileId", "summaryId"))
+			if (data.get(key) instanceof String id && !id.isBlank())
+				ids.add(id);
+		return ids;
+	}
+
+	private void checkCancellation(com.google.cloud.firestore.Transaction tx, java.util.Set<String> ids)
+			throws Exception {
+		if (ids.isEmpty())
+			return;
+		DocumentReference[] refs = ids.stream()
+				.map(id -> getFirestore().collection("processingCancellations").document(id))
+				.toArray(DocumentReference[]::new);
+		for (DocumentSnapshot snapshot : tx.getAll(refs).get())
+			if (snapshot.exists())
+				throw new java.util.concurrent.CancellationException("Processing was cancelled.");
+	}
+
+	private String writeGuarded(String collection, String document, Object value, boolean merge, boolean updateOnly) {
+		try {
+			getFirestore().runTransaction(tx -> {
+				checkCancellation(tx, cancellationIds(document, value));
+				DocumentReference ref = getFirestore().collection(collection).document(document);
+				if (updateOnly && !tx.get(ref).get().exists())
+					throw new java.util.concurrent.CancellationException("Process no longer exists.");
+				if (merge)
+					tx.set(ref, value, SetOptions.merge());
+				else
+					tx.set(ref, value);
+				return null;
+			}).get();
+			invalidateAudioMetadataCaches(collection, document);
+			return Timestamp.now().toString();
+		} catch (Exception e) {
+			if (e instanceof InterruptedException)
+				Thread.currentThread().interrupt();
+			throw new FirestoreInteractionException("Could not save processing data", e);
+		}
+	}
+
 	@SuppressWarnings("null")
 	public String saveData(String collection, String document, Object dataPojo) {
+		if (dataPojo != null && guardedCollection(collection))
+			return writeGuarded(collection, document, dataPojo, false, false);
 		if (dataPojo == null) {
 			log.error("Attempted to save null data object to {}/{}", collection, document);
 			throw new IllegalArgumentException("Data object to save cannot be null.");
@@ -307,6 +398,18 @@ public class FirebaseService {
 		}
 		try {
 			Firestore firestore = getFirestore();
+			if (guardedCollection(collection)) {
+				firestore.runTransaction(tx -> {
+					java.util.Set<String> ids = new java.util.HashSet<>();
+					for (Map.Entry<String, ?> entry : documentsById.entrySet())
+						ids.addAll(cancellationIds(entry.getKey(), entry.getValue()));
+					checkCancellation(tx, ids);
+					for (Map.Entry<String, ?> entry : documentsById.entrySet())
+						tx.set(firestore.collection(collection).document(entry.getKey()), entry.getValue());
+					return null;
+				}).get();
+				return;
+			}
 			WriteBatch batch = firestore.batch();
 			for (Map.Entry<String, ?> entry : documentsById.entrySet()) {
 				if (StringUtils.hasText(entry.getKey()) && entry.getValue() != null) {
@@ -344,6 +447,8 @@ public class FirebaseService {
 
 	@SuppressWarnings("null")
 	public String updateData(String collection, String document, Object dataPojo) {
+		if (dataPojo != null && guardedCollection(collection))
+			return writeGuarded(collection, document, dataPojo, true, false);
 		if (dataPojo == null) {
 			log.error("Attempted to update with null data object for {}/{}", collection, document);
 			throw new IllegalArgumentException("Data object for update cannot be null.");
@@ -371,6 +476,8 @@ public class FirebaseService {
 
 	@SuppressWarnings("null")
 	public String updateDataWithMap(String collection, String document, Map<String, Object> data) {
+		if (data != null && !data.isEmpty() && guardedCollection(collection))
+			return writeGuarded(collection, document, data, true, true);
 		if (data == null || data.isEmpty()) {
 			log.warn("Attempted to update data with null or empty map for {}/{}", collection, document);
 			return "No update performed (empty map)";
@@ -517,6 +624,9 @@ public class FirebaseService {
 			DocumentReference ref = getFirestore().collection(collection).document(document);
 			return getFirestore().runTransaction(transaction -> {
 				DocumentSnapshot snapshot = transaction.get(ref).get();
+				if (transaction.get(getFirestore().collection("processingCancellations").document(document)).get()
+						.exists())
+					return false;
 				if (!snapshot.exists() || !"PROCESSING_QUEUED".equals(snapshot.getString("status")))
 					return false;
 				transaction.update(ref, Map.of("status", "PROCESSING", "processingStartedAt", Timestamp.now(),
@@ -533,6 +643,9 @@ public class FirebaseService {
 			DocumentReference ref = getFirestore().collection(collection).document(document);
 			return getFirestore().runTransaction(transaction -> {
 				DocumentSnapshot snapshot = transaction.get(ref).get();
+				if (transaction.get(getFirestore().collection("processingCancellations").document(document)).get()
+						.exists())
+					return false;
 				if (!snapshot.exists() || isTerminalStatus(snapshot.getString("status")))
 					return false;
 				transaction.set(ref, data, SetOptions.merge());
@@ -549,6 +662,9 @@ public class FirebaseService {
 			DocumentReference ref = getFirestore().collection(collection).document(document);
 			return getFirestore().runTransaction(transaction -> {
 				DocumentSnapshot snapshot = transaction.get(ref).get();
+				if (transaction.get(getFirestore().collection("processingCancellations").document(document)).get()
+						.exists())
+					return false;
 				if (!snapshot.exists() || isTerminalStatus(snapshot.getString("status")))
 					return false;
 				Map<String, Object> update = new HashMap<>(terminalData);
@@ -1042,16 +1158,14 @@ public class FirebaseService {
 				recommendationsCollectionName);
 		try {
 			Firestore firestore = getFirestore();
-			WriteBatch batch = firestore.batch();
-			CollectionReference colRef = firestore.collection(recommendationsCollectionName);
-
-			for (LearningRecommendation recommendation : recommendations) {
-				DocumentReference docRef = colRef.document();
-				batch.set(docRef, Objects.requireNonNull(recommendation));
-			}
-
-			ApiFuture<List<WriteResult>> future = batch.commit();
-			future.get();
+			firestore.runTransaction(tx -> {
+				java.util.Set<String> ids = recommendations.stream().map(LearningRecommendation::getRecordingId)
+						.filter(Objects::nonNull).collect(java.util.stream.Collectors.toSet());
+				checkCancellation(tx, ids);
+				for (LearningRecommendation recommendation : recommendations)
+					tx.set(firestore.collection(recommendationsCollectionName).document(), recommendation);
+				return null;
+			}).get();
 
 			log.info("[{}] Successfully saved {} recommendations to Firestore.", recordingId, recommendations.size());
 		} catch (ExecutionException | InterruptedException e) {

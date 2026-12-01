@@ -2,6 +2,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { advanceTutorial, initialTutorial, readTutorial, returnToTutorialStep, tutorialKey, tutorialProgress } from './tutorialState.js';
 
+test('cancelling the tracked process clears stale tutorial progress even while disabled', () => {
+  const state = { ...initialTutorial, step: 5, furthestStep: 5, recordingId: 'r', jobId: 'j' };
+  assert.equal(advanceTutorial(state, { type: 'singleCancelled', recordingId: 'other' }), state);
+  assert.equal(advanceTutorial(state, { type: 'singleCancelled', recordingId: 'r' }).recordingId, null);
+  const cancelled = advanceTutorial(state, { type: 'multiCancelled', jobId: 'j' });
+  assert.equal(cancelled.step, 4);
+  assert.equal(cancelled.jobId, null);
+  assert.equal(cancelled.recordingId, 'r');
+});
+
 test('previous stages preserve source identities and allow returning to reached stages', () => {
   const completed = { ...initialTutorial, enabled: true, step: 6, furthestStep: 6, recordingId: 'r1', jobId: 'j1' };
   const previous = returnToTutorialStep(completed, 5);

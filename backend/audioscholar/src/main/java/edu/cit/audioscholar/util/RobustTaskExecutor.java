@@ -113,6 +113,8 @@ public class RobustTaskExecutor {
 	private boolean containsNonRetryableFailure(Throwable failure) {
 		Throwable current = failure;
 		while (current != null) {
+			if (current instanceof java.util.concurrent.CancellationException)
+				return true;
 			if (current instanceof NonRetryableTaskException) {
 				return true;
 			}

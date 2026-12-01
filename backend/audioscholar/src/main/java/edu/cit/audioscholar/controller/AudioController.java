@@ -109,7 +109,8 @@ public class AudioController {
 			@RequestParam(value = "title", required = false) String title,
 			@RequestParam(value = "description", required = false) String description,
 			@RequestParam(value = "outputType", required = false) String outputType,
-			@RequestHeader(value = "X-AudioScholar-Client", required = false) String clientHeader) throws IOException {
+			@RequestHeader(value = "X-AudioScholar-Client", required = false) String clientHeader,
+			@RequestHeader(value = "X-Upload-Key", required = false) String uploadKey) throws IOException {
 		log.info("Received request to /api/audio/upload with audio and potentially PowerPoint");
 		Authentication authentication = SecurityContextHolder.getContext().getAuthentication();
 		if (authentication == null || !authentication.isAuthenticated()) {
@@ -166,7 +167,7 @@ public class AudioController {
 		AudioMetadata initialMetadata;
 		try {
 			initialMetadata = audioProcessingService.queueFilesForUpload(audioFile, powerpointFile,
-					optTitle.orElse(null), optDescription.orElse(null), outputType, userId, clientHeader);
+					optTitle.orElse(null), optDescription.orElse(null), outputType, userId, clientHeader, uploadKey);
 		} catch (InvalidAudioFileException rejected) {
 			recordRejected(clientHeader, "FILE_VALIDATION_REJECTED");
 			throw rejected;

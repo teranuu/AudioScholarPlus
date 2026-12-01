@@ -2,7 +2,6 @@ package edu.cit.audioscholar.service;
 
 import java.io.IOException;
 import java.io.InputStream;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -157,10 +156,7 @@ public class MultiSourceJobService {
 		if (StringUtils.hasText(idempotencyKey)) {
 			if (idempotencyKey.length() > 128)
 				throw new IllegalArgumentException("Idempotency key must not exceed 128 characters.");
-			String deterministicJobId = UUID
-					.nameUUIDFromBytes(
-							("multi-source:" + userId + ":" + idempotencyKey).getBytes(StandardCharsets.UTF_8))
-					.toString();
+			String deterministicJobId = UploadIdentity.id("multi-source", userId, idempotencyKey);
 			Map<String, Object> existing = multiSourceJobRepository.findById(deterministicJobId);
 			if (existing != null) {
 				if (!userId.equals(existing.get("userId")))

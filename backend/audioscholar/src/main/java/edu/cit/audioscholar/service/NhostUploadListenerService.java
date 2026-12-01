@@ -193,7 +193,13 @@ public class NhostUploadListenerService {
 				return;
 			}
 
-			updateMetadataAfterUpload(metadata, nhostFileId, isAudio);
+			try {
+				if (!firebaseService.isProcessingCancelled(metadataId))
+					updateMetadataAfterUpload(metadata, nhostFileId, isAudio);
+			} finally {
+				if (nhostFileId != null && firebaseService.isProcessingCancelled(metadataId))
+					nhostStorageService.deleteFile(nhostFileId);
+			}
 
 			// checkUploadCompletionAndTriggerProcessing(metadata); // Disabled for parallel
 			// processing
