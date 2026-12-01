@@ -1,3 +1,4 @@
+import { cancelProcessing } from '../../services/processingCancellation';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { FiCheckCircle, FiClock, FiFile, FiFileText, FiLoader, FiUpload, FiXCircle } from 'react-icons/fi';
@@ -102,7 +103,7 @@ const MultiSourceFilePicker = ({ label, supportedLabel, disabled, onPick, childr
   </div>
 );
 
-const UploadProgressIndicator = ({ loading, job }) => {
+const UploadProgressIndicator = ({ loading, job, cancelling, onCancel, error }) => {
   if (!loading) return null;
   const accepted = Boolean(job?.jobId);
   return (
@@ -112,6 +113,8 @@ const UploadProgressIndicator = ({ loading, job }) => {
       <p className="text-gray-300 text-sm mt-1">
         {accepted ? 'The job is saved. You may leave this page and check it later.' : 'Keep this page open until the upload is accepted.'}
       </p>
+      <button type="button" disabled={cancelling} onClick={onCancel} className="mt-4 rounded-lg bg-white px-4 py-2 font-medium text-red-700 disabled:opacity-50">{cancelling ? 'Cancelling and deleting…' : 'Cancel upload and delete'}</button>
+      {error && <p role="alert" className="mt-3 max-w-md text-center text-white">{error}</p>}
     </div>
   );
 };
@@ -238,6 +241,11 @@ const MultiSourceUploadScreen = () => {
   const [loading, setLoading] = useState(false);
   const [polling, setPolling] = useState(false);
   const [job, setJob] = useState(null);
+  const [cancelling, setCancelling] = useState(false);
+  const [cancelNotice, setCancelNotice] = useState('');
+  const uploadRef = useRef(null);
+  const deletedJobs = useRef(new Set());
+
   const [recentJobs, setRecentJobs] = useState([]);
   const mediaInputRef = useRef(null);
   const documentInputRef = useRef(null);
@@ -247,8 +255,44 @@ const MultiSourceUploadScreen = () => {
 
   const sourceCount = mediaFiles.length + documentFiles.length;
   const remainingSlots = MAX_TOTAL_SOURCES - sourceCount;
-  const hasActiveJob = Boolean(job?.jobId && !TERMINAL_JOB_STATUSES.has(job.status));
+  const hasActiveJob = cancelling || Boolean(job?.jobId && !TERMINAL_JOB_STATUSES.has(job.status));
   const guidedJob = job?.jobId === tutorial.state.jobId ? job : recentJobs.find((item) => item.jobId === tutorial.state.jobId);
+
+  const cancelJob = async () => {
+    const request = uploadRef.current;
+    if (cancelling || (!request && !job?.jobId)) return;
+    if (request) request.cancelRequested = true;
+    setCancelling(true);
+    setFormError('');
+    try {
+      const cancelled = await cancelProcessing({ kind: 'multi-source', uploadKey: request?.key, id: job?.jobId });
+      request?.controller.abort();
+      pollAbortRef.current?.abort();
+      const removedId = cancelled?.id || request?.acceptedId || job?.jobId;
+      if (removedId) deletedJobs.current.add(removedId);
+      setRecentJobs((current) => current.filter((item) => item.jobId !== removedId));
+      if (localStorage.getItem(ACTIVE_JOB_STORAGE_KEY) === removedId) localStorage.removeItem(ACTIVE_JOB_STORAGE_KEY);
+      localStorage.removeItem(SUBMISSION_KEY_STORAGE_KEY);
+      uploadRef.current = null;
+      setJob(null);
+      setLoading(false);
+      setCancelNotice('Upload and unfinished processing cancelled and deleted.');
+      tutorial.advance({ type: 'multiCancelled', jobId: removedId });
+    } catch (error) {
+      if (request) request.cancelRequested = false;
+      if (request?.acceptedJob && !job?.jobId) {
+        setJob(request.acceptedJob);
+        mergeRecentJob(request.acceptedJob);
+        localStorage.setItem(ACTIVE_JOB_STORAGE_KEY, request.acceptedId);
+        tutorial.advance({ type: 'multiSubmitted', jobId: request.acceptedId, sourceCount: mediaFiles.length === 2 && documentFiles.length === 1 ? sourceCount : 0 });
+        if (!TERMINAL_JOB_STATUSES.has(request.acceptedJob.status)) void pollJob(request.acceptedId, localStorage.getItem('AuthToken'));
+      }
+      if (request?.finished) setLoading(false);
+      setFormError(error.message);
+    } finally {
+      setCancelling(false);
+    }
+  };
 
   const handleUnauthorized = useCallback(() => {
     localStorage.removeItem('AuthToken');
@@ -257,7 +301,7 @@ const MultiSourceUploadScreen = () => {
   }, [navigate]);
 
   const mergeRecentJob = useCallback((updatedJob) => {
-    if (!updatedJob?.jobId) return;
+    if (!updatedJob?.jobId || deletedJobs.current.has(updatedJob.jobId)) return;
     setRecentJobs((current) => [updatedJob, ...current.filter((item) => item.jobId !== updatedJob.jobId)].slice(0, 10));
   }, []);
 
@@ -305,6 +349,7 @@ const MultiSourceUploadScreen = () => {
         }
         transientFailures = 0;
         const current = await response.json();
+        if (controller.signal.aborted || deletedJobs.current.has(current.jobId)) return;
         setJob(current);
         mergeRecentJob(current);
         if (TERMINAL_JOB_STATUSES.has(current.status)) {
@@ -344,7 +389,7 @@ const MultiSourceUploadScreen = () => {
         }
         if (response.ok) {
           const jobs = await response.json();
-          if (!cancelled) setRecentJobs(jobs);
+          if (!cancelled) setRecentJobs(jobs.filter((item) => !deletedJobs.current.has(item.jobId)));
         }
       } catch {
         // Recovery is best-effort; a new upload remains available when the API is offline.
@@ -421,6 +466,9 @@ const MultiSourceUploadScreen = () => {
   };
 
   const openRecentJob = (selectedJob) => {
+    if (cancelling) return;
+    uploadRef.current = null;
+    setCancelNotice('');
     setFormError('');
     setJob(selectedJob);
     const token = localStorage.getItem('AuthToken');
@@ -468,13 +516,18 @@ const MultiSourceUploadScreen = () => {
     if (description.trim()) formData.append('description', description.trim());
 
     setLoading(true);
+    setCancelNotice('');
+    const request = { controller: new AbortController(), cancelRequested: false };
+    uploadRef.current = request;
     try {
       let submissionKey = localStorage.getItem(SUBMISSION_KEY_STORAGE_KEY);
       if (!submissionKey) {
         submissionKey = globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2)}`;
         localStorage.setItem(SUBMISSION_KEY_STORAGE_KEY, submissionKey);
       }
+      request.key = submissionKey;
       const response = await fetch(`${API_BASE_URL}api/audio/multi-source`, {
+        signal: request.controller.signal,
         method: 'POST',
         headers: {
           Authorization: `Bearer ${token}`,
@@ -501,6 +554,10 @@ const MultiSourceUploadScreen = () => {
         }
         throw new Error(data.message || `Upload failed with status ${response.status}`);
       }
+      if (uploadRef.current !== request) return;
+      request.acceptedId = data.jobId;
+      request.acceptedJob = data;
+      if (request.cancelRequested) return;
       localStorage.removeItem(SUBMISSION_KEY_STORAGE_KEY);
       localStorage.setItem(ACTIVE_JOB_STORAGE_KEY, data.jobId);
       tutorial.advance({ type: 'multiSubmitted', jobId: data.jobId, sourceCount: mediaFiles.length === 2 && documentFiles.length === 1 ? sourceCount : 0 });
@@ -513,15 +570,16 @@ const MultiSourceUploadScreen = () => {
         await pollJob(data.jobId, token);
       }
     } catch (err) {
-      setFormError(err.message);
+      if (err.name !== 'AbortError' && !request.cancelRequested && uploadRef.current === request) setFormError(err.message);
     } finally {
-      setLoading(false);
+      request.finished = true;
+      if (uploadRef.current === request && !request.cancelRequested) setLoading(false);
     }
   };
 
   return (
     <div className="relative min-h-screen flex flex-col">
-      <UploadProgressIndicator loading={loading} job={job} />
+      <UploadProgressIndicator loading={loading} job={job} cancelling={cancelling} onCancel={cancelJob} error={formError} />
 
       <Header />
       <main className="flex-grow flex flex-col items-center justify-center py-12 bg-gray-50 dark:bg-gray-900 transition-colors duration-200">
@@ -625,6 +683,8 @@ const MultiSourceUploadScreen = () => {
               </button>
             </form>
 
+            {cancelNotice && <p role="status" className="mt-4 text-sm text-teal-700 dark:text-teal-300">{cancelNotice}</p>}
+            {((job?.jobId && job.status !== 'COMPLETE') || (!loading && uploadRef.current && formError)) && <button type="button" disabled={cancelling} onClick={cancelJob} className="mt-4 rounded-lg border border-red-300 px-4 py-2 text-sm font-medium text-red-700 dark:text-red-300 disabled:opacity-50">{cancelling ? 'Cancelling and deleting…' : 'Cancel processing and delete unfinished job'}</button>}
             <div data-tutorial="multi-result" data-tutorial-ready={job?.jobId === tutorial.state.jobId && job?.status === 'COMPLETE' && Boolean(job?.mergedSummary)}>
             {tutorial.state.enabled && tutorial.state.step === 5 && <p role="status" className="mt-6 text-sm text-teal-700 dark:text-teal-300">{job?.jobId === tutorial.state.jobId ? `Tutorial job: ${job.status}. Review its results below when ready.` : 'Open your submitted tutorial job using the tutorial panel or Recent jobs.'}</p>}
             <div data-tutorial="multi-quality"><MultiSourceQualityReports job={job} /></div>

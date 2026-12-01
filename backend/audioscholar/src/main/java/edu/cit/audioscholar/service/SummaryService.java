@@ -139,7 +139,7 @@ public class SummaryService {
 			}
 			keyPoint.setSummaryId(summary.getSummaryId());
 		}
-		summaryRepository.saveKeyPoints(keyPoints);
+		summaryRepository.saveKeyPoints(keyPoints, summary.getRecordingId());
 	}
 
 	private void populateMissingKeyPointTimestamps(Summary summary) {

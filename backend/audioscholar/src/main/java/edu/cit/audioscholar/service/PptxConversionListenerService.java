@@ -132,7 +132,13 @@ public class PptxConversionListenerService {
 			updates.put("status", ProcessingStatus.PDF_CONVERSION_COMPLETE.name());
 			updates.put("lastUpdated", Timestamp.now());
 
-			firebaseService.updateDataWithMap(firebaseService.getAudioMetadataCollectionName(), metadataId, updates);
+			try {
+				firebaseService.updateDataWithMap(firebaseService.getAudioMetadataCollectionName(), metadataId,
+						updates);
+			} finally {
+				if (conversionResult.pdfFileId() != null && firebaseService.isProcessingCancelled(metadataId))
+					nhostStorageService.deleteFile(conversionResult.pdfFileId());
+			}
 			logger.info("AudioMetadata updated with PDF details and status PDF_CONVERSION_COMPLETE for ID: {}",
 					metadataId);
 

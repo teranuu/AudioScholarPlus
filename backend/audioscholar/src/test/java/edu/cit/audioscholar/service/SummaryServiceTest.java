@@ -30,7 +30,7 @@ class SummaryServiceTest {
 		service.createSummary(summary);
 
 		ArgumentCaptor<List<SummaryKeyPoint>> points = ArgumentCaptor.forClass(List.class);
-		verify(repository).saveKeyPoints(points.capture());
+		verify(repository).saveKeyPoints(points.capture(), org.mockito.ArgumentMatchers.eq("recording-1"));
 		verify(repository).save(summary);
 		org.junit.jupiter.api.Assertions.assertEquals("summary-1", points.getValue().get(0).getSummaryId());
 	}

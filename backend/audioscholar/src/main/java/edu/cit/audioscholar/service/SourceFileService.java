@@ -55,21 +55,9 @@ public class SourceFileService {
 	}
 
 	public void delete(SourceFile sourceFile) {
-		RuntimeException failure = null;
-		try {
+		if (sourceFile.getStorageObjectId() != null && !sourceFile.getStorageObjectId().isBlank())
 			storageService.deleteSourceFile(sourceFile.getStorageObjectId());
-		} catch (RuntimeException e) {
-			failure = e;
-		}
-		try {
-			sourceFileRepository.delete(sourceFile.getSourceFileId());
-		} catch (RuntimeException e) {
-			if (failure == null)
-				failure = e;
-			else
-				failure.addSuppressed(e);
-		}
-		if (failure != null)
-			throw failure;
+		// Keep the storage reference if deletion fails so cleanup can be retried.
+		sourceFileRepository.delete(sourceFile.getSourceFileId());
 	}
 }
