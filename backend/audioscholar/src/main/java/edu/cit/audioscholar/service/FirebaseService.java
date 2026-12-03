@@ -878,7 +878,7 @@ public class FirebaseService {
 						Timestamp.ofTimeSecondsAndNanos(from.getEpochSecond(), from.getNano()))
 				.whereLessThan("occurredAt", Timestamp.ofTimeSecondsAndNanos(to.getEpochSecond(), to.getNano()))
 				.orderBy("occurredAt");
-		return boundedExportQuery(query, limit);
+		return boundedExportQuery(query, limit, "collection=validationEvents, fields=[clientSource, occurredAt]");
 	}
 
 	public List<Map<String, Object>> queryValidationExportEvidence(String collection,
@@ -895,9 +895,12 @@ public class FirebaseService {
 		// scan.
 		for (int offset = 0; offset < filters.size(); offset += 30) {
 			var batch = filters.subList(offset, Math.min(offset + 30, filters.size()));
-			List<Map<String, Object>> matches = boundedExportQuery(getFirestore().collection(collection).where(
-					com.google.cloud.firestore.Filter.or(batch.toArray(com.google.cloud.firestore.Filter[]::new))),
-					remaining);
+			List<Map<String, Object>> matches = boundedExportQuery(
+					getFirestore().collection(collection)
+							.where(com.google.cloud.firestore.Filter
+									.or(batch.toArray(com.google.cloud.firestore.Filter[]::new))),
+					remaining,
+					"collection=" + collection + ", fields=" + links.keySet() + ", batch=" + (offset / 30 + 1));
 			remaining -= matches.size();
 			for (Map<String, Object> row : matches)
 				rows.put(String.valueOf(row.get("id")), row);
@@ -905,7 +908,7 @@ public class FirebaseService {
 		return new ArrayList<>(rows.values());
 	}
 
-	private List<Map<String, Object>> boundedExportQuery(Query query, int limit) {
+	private List<Map<String, Object>> boundedExportQuery(Query query, int limit, String context) {
 		try {
 			List<Map<String, Object>> rows = documentsWithIds(query.limit(limit + 1).get().get().getDocuments());
 			if (rows.size() > limit)
@@ -915,9 +918,9 @@ public class FirebaseService {
 			return rows;
 		} catch (InterruptedException e) {
 			Thread.currentThread().interrupt();
-			throw new FirestoreInteractionException("Validation export interrupted", e);
+			throw new FirestoreInteractionException("Validation export interrupted (" + context + ")", e);
 		} catch (ExecutionException e) {
-			throw new FirestoreInteractionException("Validation export query failed", e);
+			throw new FirestoreInteractionException("Validation export query failed (" + context + ")", e);
 		}
 	}
 

@@ -15,6 +15,8 @@ import java.util.stream.Collectors;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.http.HttpHeaders;
@@ -37,6 +39,7 @@ import edu.cit.audioscholar.service.ValidationEventService;
 @PreAuthorize("hasRole('ADMIN')")
 @ConditionalOnProperty(name = "validation.export.enabled", havingValue = "true", matchIfMissing = false)
 public class ValidationExportController {
+	private static final Logger log = LoggerFactory.getLogger(ValidationExportController.class);
 	private static final Set<String> VALID_OUTPUT_TYPES = Set.of("NOTES", "STUDY_MATERIAL", "REVIEW_MATERIAL");
 	private static final Set<String> ALWAYS_REDACT = Set.of("userid", "email", "filename", "fileurl", "storageurl",
 			"transcripttext", "transcriptcontent", "tempaudiofilepath", "tempfilepath", "temppptxfilepath",
@@ -266,6 +269,7 @@ public class ValidationExportController {
 	@org.springframework.web.bind.annotation.ExceptionHandler(edu.cit.audioscholar.exception.FirestoreInteractionException.class)
 	public ResponseEntity<Map<String, Object>> exportDatabaseError(
 			edu.cit.audioscholar.exception.FirestoreInteractionException ex) {
+		log.error("Validation export failed: {}", ex.getMessage(), ex);
 		boolean quota = false;
 		for (Throwable cause = ex; cause != null; cause = cause.getCause())
 			quota |= cause instanceof com.google.api.gax.rpc.ResourceExhaustedException

@@ -22,6 +22,25 @@ import edu.cit.audioscholar.service.FirebaseService;
 
 class ValidationExportControllerTest {
 	@Test
+	@org.junit.jupiter.api.extension.ExtendWith(org.springframework.boot.test.system.OutputCaptureExtension.class)
+	void databaseFailuresLogCausesWithoutExposingServerDetails(
+			org.springframework.boot.test.system.CapturedOutput output) {
+		var controller = new ValidationExportController(mock(FirebaseService.class), new ObjectMapper());
+		for (var status : List.of(io.grpc.Status.FAILED_PRECONDITION, io.grpc.Status.PERMISSION_DENIED,
+				io.grpc.Status.UNAVAILABLE, io.grpc.Status.DEADLINE_EXCEEDED, io.grpc.Status.RESOURCE_EXHAUSTED)) {
+			var response = controller
+					.exportDatabaseError(new edu.cit.audioscholar.exception.FirestoreInteractionException(
+							"Validation export query failed (collection=summaries, fields=[recordingId], batch=2)",
+							new java.util.concurrent.ExecutionException(
+									status.withDescription("server-only-detail").asRuntimeException())));
+			assertThat(response.getStatusCode().value())
+					.isEqualTo(status == io.grpc.Status.RESOURCE_EXHAUSTED ? 429 : 503);
+			assertThat(response.getBody().toString()).doesNotContain("server-only-detail", "collection=summaries");
+			assertThat(output.getAll()).contains("Validation export failed", "collection=summaries", "batch=2",
+					"Caused by: io.grpc.StatusRuntimeException: " + status.getCode(), "server-only-detail");
+		}
+	}
+	@Test
 	void emptyRangeSkipsAllEvidenceQueriesAndInvalidObjectivesFailBeforeReads() throws Exception {
 		FirebaseService firebase = mock(FirebaseService.class);
 		var controller = new ValidationExportController(firebase, new ObjectMapper());

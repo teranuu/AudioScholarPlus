@@ -105,6 +105,13 @@ public class FirebaseServiceTest {
 		org.mockito.Mockito.verify(query).whereLessThan("occurredAt",
 				com.google.cloud.Timestamp.ofTimeSecondsAndNanos(end.getEpochSecond(), 0));
 		org.mockito.Mockito.verify(query).limit(5001);
+		var failure = io.grpc.Status.PERMISSION_DENIED.withDescription("test permission failure").asRuntimeException();
+		when(query.get()).thenReturn(com.google.api.core.ApiFutures.immediateFailedFuture(failure));
+		var error = assertThrows(edu.cit.audioscholar.exception.FirestoreInteractionException.class,
+				() -> firebaseService.queryValidationExportEvents(start, end, "WEB", 5000));
+		org.assertj.core.api.Assertions.assertThat(error).hasMessageContaining("collection=validationEvents")
+				.hasMessageContaining("fields=[clientSource, occurredAt]").hasRootCause(failure);
+		org.junit.jupiter.api.Assertions.assertFalse(Thread.currentThread().isInterrupted());
 	}
 
 	@Test
@@ -133,6 +140,14 @@ public class FirebaseServiceTest {
 		var error = assertThrows(org.springframework.web.server.ResponseStatusException.class, () -> firebaseService
 				.queryValidationExportEvidence("summaries", Map.of("recordingId", java.util.Set.of("r1")), 0));
 		assertEquals(422, error.getStatusCode().value());
+		var failure = io.grpc.Status.UNAVAILABLE.asRuntimeException();
+		when(query.get()).thenReturn(com.google.api.core.ApiFutures.immediateFailedFuture(failure));
+		var databaseError = assertThrows(edu.cit.audioscholar.exception.FirestoreInteractionException.class,
+				() -> firebaseService.queryValidationExportEvidence("summaries",
+						Map.of("recordingId", java.util.Set.of("private-recording-id")), 100));
+		org.assertj.core.api.Assertions.assertThat(databaseError).hasMessageContaining("collection=summaries")
+				.hasMessageContaining("fields=[recordingId]").hasMessageContaining("batch=1").hasRootCause(failure);
+		org.assertj.core.api.Assertions.assertThat(databaseError.getMessage()).doesNotContain("private-recording-id");
 	}
 
 }
