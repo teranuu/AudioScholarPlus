@@ -883,27 +883,24 @@ public class FirebaseService {
 
 	public List<Map<String, Object>> queryValidationExportEvidence(String collection,
 			Map<String, java.util.Set<String>> links, int limit) {
-		List<com.google.cloud.firestore.Filter> filters = new ArrayList<>();
-		links.forEach((field,
-				ids) -> ids.forEach(id -> filters.add(field.equals("__name__")
-						? com.google.cloud.firestore.Filter.equalTo(com.google.cloud.firestore.FieldPath.documentId(),
-								id)
-						: com.google.cloud.firestore.Filter.equalTo(field, id))));
 		Map<String, Map<String, Object>> rows = new java.util.LinkedHashMap<>();
 		int remaining = limit;
-		// Firestore permits at most 30 disjunctions. Never fall back to a collection
-		// scan.
-		for (int offset = 0; offset < filters.size(); offset += 30) {
-			var batch = filters.subList(offset, Math.min(offset + 30, filters.size()));
-			List<Map<String, Object>> matches = boundedExportQuery(
-					getFirestore().collection(collection)
-							.where(com.google.cloud.firestore.Filter
-									.or(batch.toArray(com.google.cloud.firestore.Filter[]::new))),
-					remaining,
-					"collection=" + collection + ", fields=" + links.keySet() + ", batch=" + (offset / 30 + 1));
-			remaining -= matches.size();
-			for (Map<String, Object> row : matches)
-				rows.put(String.valueOf(row.get("id")), row);
+		// Keep document-ID lookups out of mixed-field OR queries that require extra
+		// indexes.
+		for (var link : links.entrySet()) {
+			List<String> ids = new ArrayList<>(link.getValue());
+			for (int offset = 0; offset < ids.size(); offset += 30) {
+				var batch = ids.subList(offset, Math.min(offset + 30, ids.size()));
+				CollectionReference reference = getFirestore().collection(collection);
+				Query query = link.getKey().equals("__name__")
+						? reference.whereIn(com.google.cloud.firestore.FieldPath.documentId(), batch)
+						: reference.whereIn(link.getKey(), batch);
+				List<Map<String, Object>> matches = boundedExportQuery(query, remaining,
+						"collection=" + collection + ", fields=[" + link.getKey() + "], batch=" + (offset / 30 + 1));
+				remaining -= matches.size();
+				for (Map<String, Object> row : matches)
+					rows.put(String.valueOf(row.get("id")), row);
+			}
 		}
 		return new ArrayList<>(rows.values());
 	}

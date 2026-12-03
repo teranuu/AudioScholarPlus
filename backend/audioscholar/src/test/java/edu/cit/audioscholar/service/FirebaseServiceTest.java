@@ -122,7 +122,7 @@ public class FirebaseServiceTest {
 		var snapshot = mock(com.google.cloud.firestore.QuerySnapshot.class);
 		org.springframework.test.util.ReflectionTestUtils.setField(firebaseService, "firestore", db);
 		when(db.collection("summaries")).thenReturn(collection);
-		when(collection.where(org.mockito.ArgumentMatchers.any(com.google.cloud.firestore.Filter.class)))
+		when(collection.whereIn(org.mockito.ArgumentMatchers.eq("recordingId"), org.mockito.ArgumentMatchers.anyList()))
 				.thenReturn(query);
 		when(query.get()).thenReturn(com.google.api.core.ApiFutures.immediateFuture(snapshot));
 		when(snapshot.getDocuments()).thenReturn(java.util.List.of());
@@ -131,7 +131,7 @@ public class FirebaseServiceTest {
 		assertEquals(java.util.List.of(),
 				firebaseService.queryValidationExportEvidence("summaries", Map.of("recordingId", ids), 10000));
 		org.mockito.Mockito.verify(collection, org.mockito.Mockito.times(2))
-				.where(org.mockito.ArgumentMatchers.any(com.google.cloud.firestore.Filter.class));
+				.whereIn(org.mockito.ArgumentMatchers.eq("recordingId"), org.mockito.ArgumentMatchers.anyList());
 		org.mockito.Mockito.verify(collection, org.mockito.Mockito.never()).get();
 		var document = mock(com.google.cloud.firestore.QueryDocumentSnapshot.class);
 		when(document.getData()).thenAnswer(invocation -> new java.util.HashMap<>(Map.of("summaryId", "s1")));
@@ -148,6 +148,48 @@ public class FirebaseServiceTest {
 		org.assertj.core.api.Assertions.assertThat(databaseError).hasMessageContaining("collection=summaries")
 				.hasMessageContaining("fields=[recordingId]").hasMessageContaining("batch=1").hasRootCause(failure);
 		org.assertj.core.api.Assertions.assertThat(databaseError.getMessage()).doesNotContain("private-recording-id");
+	}
+
+	@Test
+	void exportMetadataSeparatesDocumentIdsFromRecordingIdsAndDeduplicatesMatches() throws Exception {
+		var db = mock(com.google.cloud.firestore.Firestore.class);
+		var collection = mock(com.google.cloud.firestore.CollectionReference.class);
+		var query = mock(com.google.cloud.firestore.Query.class, org.mockito.Mockito.RETURNS_SELF);
+		var snapshot = mock(com.google.cloud.firestore.QuerySnapshot.class);
+		org.springframework.test.util.ReflectionTestUtils.setField(firebaseService, "firestore", db);
+		when(db.collection("audio_metadata")).thenReturn(collection);
+		when(collection.whereIn(org.mockito.ArgumentMatchers.eq(com.google.cloud.firestore.FieldPath.documentId()),
+				org.mockito.ArgumentMatchers.anyList())).thenReturn(query);
+		when(collection.whereIn(org.mockito.ArgumentMatchers.eq("recordingId"), org.mockito.ArgumentMatchers.anyList()))
+				.thenReturn(query);
+		when(query.get()).thenReturn(com.google.api.core.ApiFutures.immediateFuture(snapshot));
+		var document = mock(com.google.cloud.firestore.QueryDocumentSnapshot.class);
+		when(document.getId()).thenReturn("metadata-1");
+		when(document.getData())
+				.thenAnswer(invocation -> new java.util.HashMap<>(Map.of("recordingId", "recording-1")));
+		when(snapshot.getDocuments()).thenReturn(java.util.List.of(document));
+		var ids = java.util.stream.IntStream.range(0, 100).mapToObj(i -> "recording-" + i)
+				.collect(java.util.stream.Collectors.toCollection(java.util.LinkedHashSet::new));
+		var links = new java.util.LinkedHashMap<String, java.util.Set<String>>();
+		links.put("__name__", ids);
+		links.put("recordingId", ids);
+		var rows = firebaseService.queryValidationExportEvidence("audio_metadata", links, 100);
+		assertEquals(1, rows.size());
+		assertEquals("metadata-1", rows.get(0).get("id"));
+		for (int offset = 0; offset < 100; offset += 30) {
+			var batch = new java.util.ArrayList<>(ids).subList(offset, Math.min(offset + 30, 100));
+			org.mockito.Mockito.verify(collection).whereIn(com.google.cloud.firestore.FieldPath.documentId(), batch);
+			org.mockito.Mockito.verify(collection).whereIn("recordingId", batch);
+		}
+		org.mockito.Mockito.verify(collection, org.mockito.Mockito.never())
+				.where(org.mockito.ArgumentMatchers.any(com.google.cloud.firestore.Filter.class));
+		org.mockito.Mockito.verify(collection, org.mockito.Mockito.never()).get();
+		org.mockito.Mockito.verify(query).limit(101);
+		org.mockito.Mockito.verify(query).limit(94);
+		org.mockito.Mockito.clearInvocations(db, collection, query);
+		assertEquals(java.util.List.of(), firebaseService.queryValidationExportEvidence("audio_metadata",
+				Map.of("__name__", java.util.Set.of()), 100));
+		org.mockito.Mockito.verifyNoInteractions(db, collection, query);
 	}
 
 }

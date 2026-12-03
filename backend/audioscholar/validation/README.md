@@ -55,7 +55,9 @@ framework reference; use the manifest's `legacyEventCodeCrosswalk`.
 For roughly 30 participants, include all their study jobs in the date range rather
 than truncating to 30 rows (one participant can have multiple jobs and attempts).
 An export allows up to 5,000 in-range events and 10,000 linked evidence rows. Queries
-batch at most 30 linkage conditions and use a limit plus one overflow sentinel.
+batch at most 30 IDs per field with `whereIn` and use a limit plus one overflow sentinel.
+Document-ID and `recordingId` lookups run separately, avoiding the mixed-field OR
+query that failed on `audio_metadata`; duplicate matches are merged in the export.
 Repeated matches within a collection also consume that query budget. If a limit is
 exceeded, HTTP 422 asks for a shorter interval or fewer objectives; no partial file
 is returned. Use adjacent non-overlapping time windows and retain each manifest.
