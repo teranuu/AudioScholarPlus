@@ -871,6 +871,56 @@ public class FirebaseService {
 		return results;
 	}
 
+	public List<Map<String, Object>> queryValidationExportEvents(java.time.Instant from, java.time.Instant to,
+			String clientSource, int limit) {
+		Query query = getFirestore().collection("validationEvents").whereEqualTo("clientSource", clientSource)
+				.whereGreaterThanOrEqualTo("occurredAt",
+						Timestamp.ofTimeSecondsAndNanos(from.getEpochSecond(), from.getNano()))
+				.whereLessThan("occurredAt", Timestamp.ofTimeSecondsAndNanos(to.getEpochSecond(), to.getNano()))
+				.orderBy("occurredAt");
+		return boundedExportQuery(query, limit);
+	}
+
+	public List<Map<String, Object>> queryValidationExportEvidence(String collection,
+			Map<String, java.util.Set<String>> links, int limit) {
+		List<com.google.cloud.firestore.Filter> filters = new ArrayList<>();
+		links.forEach((field,
+				ids) -> ids.forEach(id -> filters.add(field.equals("__name__")
+						? com.google.cloud.firestore.Filter.equalTo(com.google.cloud.firestore.FieldPath.documentId(),
+								id)
+						: com.google.cloud.firestore.Filter.equalTo(field, id))));
+		Map<String, Map<String, Object>> rows = new java.util.LinkedHashMap<>();
+		int remaining = limit;
+		// Firestore permits at most 30 disjunctions. Never fall back to a collection
+		// scan.
+		for (int offset = 0; offset < filters.size(); offset += 30) {
+			var batch = filters.subList(offset, Math.min(offset + 30, filters.size()));
+			List<Map<String, Object>> matches = boundedExportQuery(getFirestore().collection(collection).where(
+					com.google.cloud.firestore.Filter.or(batch.toArray(com.google.cloud.firestore.Filter[]::new))),
+					remaining);
+			remaining -= matches.size();
+			for (Map<String, Object> row : matches)
+				rows.put(String.valueOf(row.get("id")), row);
+		}
+		return new ArrayList<>(rows.values());
+	}
+
+	private List<Map<String, Object>> boundedExportQuery(Query query, int limit) {
+		try {
+			List<Map<String, Object>> rows = documentsWithIds(query.limit(limit + 1).get().get().getDocuments());
+			if (rows.size() > limit)
+				throw new org.springframework.web.server.ResponseStatusException(
+						org.springframework.http.HttpStatus.UNPROCESSABLE_ENTITY,
+						"Export is too large. Use a shorter date range or fewer objective codes; no partial export was produced.");
+			return rows;
+		} catch (InterruptedException e) {
+			Thread.currentThread().interrupt();
+			throw new FirestoreInteractionException("Validation export interrupted", e);
+		} catch (ExecutionException e) {
+			throw new FirestoreInteractionException("Validation export query failed", e);
+		}
+	}
+
 	@SuppressWarnings("null")
 	public List<Map<String, Object>> getAllData(String collection) {
 		try {

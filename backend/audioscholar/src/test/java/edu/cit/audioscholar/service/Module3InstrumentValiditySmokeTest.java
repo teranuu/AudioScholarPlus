@@ -2,6 +2,7 @@ package edu.cit.audioscholar.service;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -269,7 +270,10 @@ class Module3InstrumentValiditySmokeTest {
 			when(firebase.queryCollection(anyString(), anyString(), any()))
 					.thenAnswer(invocation -> rows(invocation.getArgument(0)).stream().filter(row -> java.util.Objects
 							.equals(row.get(invocation.getArgument(1)), invocation.getArgument(2))).toList());
-			when(firebase.getAllData(anyString())).thenAnswer(invocation -> rows(invocation.getArgument(0)));
+			when(firebase.queryValidationExportEvents(any(), any(), anyString(), anyInt())).thenAnswer(
+					invocation -> firebase.queryValidationExportEvidence("validationEvents", Map.of(), 5000));
+			when(firebase.queryValidationExportEvidence(anyString(), anyMap(), anyInt()))
+					.thenAnswer(invocation -> rows(invocation.getArgument(0)));
 			when(firebase.updateDataWithMap(anyString(), anyString(), anyMap())).thenAnswer(invocation -> {
 				String collection = invocation.getArgument(0), id = invocation.getArgument(1);
 				Map<String, Object> merged = new LinkedHashMap<>(collection(collection).getOrDefault(id, Map.of()));

@@ -2,6 +2,7 @@ package edu.cit.audioscholar.validation;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doAnswer;
@@ -196,7 +197,9 @@ class Module2ProcessingLoggingSmokeTest {
 				});
 		when(firebase.getData(anyString(), anyString()))
 				.thenAnswer(invocation -> collection(store, invocation.getArgument(0)).get(invocation.getArgument(1)));
-		when(firebase.getAllData(anyString()))
+		when(firebase.queryValidationExportEvents(any(), any(), anyString(), anyInt()))
+				.thenAnswer(invocation -> firebase.queryValidationExportEvidence("validationEvents", Map.of(), 5000));
+		when(firebase.queryValidationExportEvidence(anyString(), anyMap(), anyInt()))
 				.thenAnswer(invocation -> new ArrayList<>(collection(store, invocation.getArgument(0)).values()));
 		when(firebase.queryCollection(anyString(), anyString(), any())).thenAnswer(invocation -> {
 			String collection = invocation.getArgument(0), field = invocation.getArgument(1);
