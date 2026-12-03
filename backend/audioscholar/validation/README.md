@@ -36,6 +36,46 @@ statuses, legacy event-code crosswalk, and raw evidence collections. Text remain
 redacted by default. Filtered exports use event tags to retain associated Firestore
 evidence. R2, R6, R7, and R10 require participant evidence outside this evaluator.
 
+### Small-cohort exports and Firebase free tier
+
+Exports now query events by client and the half-open time interval `[from, to)` in
+Firestore, then query only linked evidence for the requested historical objective
+codes. The existing `validationEvents` composite index on `clientSource, occurredAt`
+must be deployed and ready. There is no collection-scan fallback if an index is missing.
+All in-range lifecycle events for matching workflows remain included so failures and
+denominators are not lost. Related artifacts are linked by workflow/source/summary ID;
+the event interval is the cohort boundary, not a separate artifact creation-time filter.
+
+For output accuracy alone, use `objectiveCodes=1&includeText=true`. This fetches
+summaries, summary points, merged outputs, and workflow completeness metadata, but
+never warning candidates, quality reports, or semantic decisions. Omitted codes
+continue to mean all objectives. Codes are **not** the 1-15 numbering in the newer
+framework reference; use the manifest's `legacyEventCodeCrosswalk`.
+
+For roughly 30 participants, include all their study jobs in the date range rather
+than truncating to 30 rows (one participant can have multiple jobs and attempts).
+An export allows up to 5,000 in-range events and 10,000 linked evidence rows. Queries
+batch at most 30 linkage conditions and use a limit plus one overflow sentinel.
+Repeated matches within a collection also consume that query budget. If a limit is
+exceeded, HTTP 422 asks for a shorter interval or fewer objectives; no partial file
+is returned. Use adjacent non-overlapping time windows and retain each manifest.
+These are safety bounds, not a guarantee that every 30-person study fits or that
+an export has available quota. Keep study jobs within a window when possible so
+lifecycle checks can see their start and completion.
+
+Unselected datasets are omitted from JSONL/ZIP and their statuses are marked
+`NOT_REQUESTED`. Reviewer text remains opt-in; administrator access and redaction
+remain enforced. The server returns HTTP 429 for Firestore quota exhaustion and
+503 for other Firestore query failures. Do not repeatedly retry an exhausted quota.
+
+[Firebase's free quota](https://firebase.google.com/docs/firestore/quotas) includes
+50,000 document reads per day, shared with normal app use, and resets around midnight
+Pacific time. Check Firestore Usage and Google Cloud API Quotas to identify the
+actual exhausted limit. Smaller payloads alone do not reduce document read charges.
+The existing index file also declares TTL policies; TTL deletion requires billing,
+so do not enable those policies as part of a Spark/free-tier export fix. Verify the
+required composite index separately in the console.
+
 Reviewers inspect each complete recording before seeing system flags, then fill in `reviewed-recordings.csv`, `problem-segments.csv`, and `warning-template-reviews.csv`. Convert and validate them:
 
 ```text

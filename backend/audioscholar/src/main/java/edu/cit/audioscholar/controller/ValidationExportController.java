@@ -66,39 +66,69 @@ public class ValidationExportController {
 			throw new IllegalArgumentException("Use an increasing UTC range and clientSource=WEB or ANDROID");
 		if (!Set.of("jsonl", "zip").contains(format))
 			throw new IllegalArgumentException("format must be jsonl or zip");
-		List<Map<String, Object>> rangeEvents = firebase.getAllData("validationEvents").stream()
-				.filter(e -> clientSource.equals(e.get("clientSource"))).filter(e -> {
+		Set<Integer> requested = objectiveCodes == null || objectiveCodes.isEmpty()
+				? rawEvidenceCollectionsByObjective().keySet()
+				: new LinkedHashSet<>(objectiveCodes);
+		if (!rawEvidenceCollectionsByObjective().keySet().containsAll(requested))
+			throw new org.springframework.web.server.ResponseStatusException(
+					org.springframework.http.HttpStatus.BAD_REQUEST,
+					"objectiveCodes must contain historical codes 1-14");
+		List<Map<String, Object>> rangeEvents = firebase.queryValidationExportEvents(start, end, clientSource, 5000)
+				.stream().filter(e -> clientSource.equals(e.get("clientSource"))).filter(e -> {
 					Instant at = instant(e.get("occurredAt"));
 					return at != null && !at.isBefore(start) && at.isBefore(end);
 				}).sorted(Comparator.comparing(e -> instant(e.get("occurredAt")))).toList();
 		Set<String> workflowIds = rangeEvents.stream()
 				.filter(e -> objectiveCodes == null || objectiveCodes.isEmpty()
 						|| ((List<?>) e.getOrDefault("objectiveCodes", List.of())).stream()
-								.anyMatch(c -> c instanceof Number n && objectiveCodes.contains(n.intValue())))
-				.map(e -> (String) e.get("workflowId")).filter(java.util.Objects::nonNull).collect(Collectors.toSet());
+								.anyMatch(c -> c instanceof Number n && requested.contains(n.intValue())))
+				.map(e -> (String) e.get("workflowId")).filter(java.util.Objects::nonNull)
+				.collect(Collectors.toCollection(LinkedHashSet::new));
+		// Lifecycle and failure events are required even when their tags differ from
+		// the requested objective.
 		List<Map<String, Object>> events = rangeEvents.stream()
 				.filter(event -> workflowIds.contains(event.get("workflowId"))).toList();
+		Set<String> selected = new LinkedHashSet<>(List.of("events", "audio_metadata", "multiSourceJobs"));
+		requested.forEach(code -> selected.addAll(rawEvidenceCollectionsByObjective().get(code)));
 		Map<String, List<Map<String, Object>>> datasets = new LinkedHashMap<>();
 		datasets.put("events", events.stream().map(e -> sanitize(e, false)).toList());
-		Set<String> sourceIds = firebase.getAllData("sourceFiles").stream()
-				.filter(r -> workflowIds.contains(r.get("jobId"))).map(r -> (String) r.get("sourceFileId"))
-				.filter(java.util.Objects::nonNull).collect(Collectors.toSet());
-		Set<String> summaryIds = firebase.getAllData("summaries").stream()
-				.filter(r -> workflowIds.contains(r.get("recordingId"))).map(r -> (String) r.get("summaryId"))
-				.filter(java.util.Objects::nonNull).collect(Collectors.toSet());
-		Set<String> mergedSummaryIds = firebase.getAllData("mergedSummaries").stream()
-				.filter(r -> workflowIds.contains(r.get("jobId"))).map(r -> (String) r.get("mergedSummaryId"))
-				.filter(java.util.Objects::nonNull).collect(Collectors.toSet());
+		COLLECTIONS.forEach(collection -> datasets.put(collection, List.of()));
+		Set<String> sourceIds = new LinkedHashSet<>(), summaryIds = new LinkedHashSet<>();
+		int remaining = 10000;
+		// Parent collections precede children, so each collection is fetched only once.
 		for (String collection : COLLECTIONS) {
-			List<Map<String, Object>> rows = new ArrayList<>();
-			for (Map<String, Object> row : firebase.getAllData(collection))
-				if (workflowIds.contains(row.get("id")) || workflowIds.contains(row.get("recordingId"))
-						|| workflowIds.contains(row.get("jobId")) || workflowIds.contains(row.get("workflowId"))
-						|| sourceIds.contains(row.get("sourceFileId")) || sourceIds.contains(row.get("recordingId"))
-						|| summaryIds.contains(row.get("summaryId"))
-						|| mergedSummaryIds.contains(row.get("mergedSummaryId")))
-					rows.add(sanitize(row, includeText));
-			datasets.put(collection, rows);
+			if (!selected.contains(collection) || workflowIds.isEmpty())
+				continue;
+			Map<String, Set<String>> links = new LinkedHashMap<>();
+			Set<String> recordingIds = new LinkedHashSet<>(workflowIds);
+			recordingIds.addAll(sourceIds);
+			switch (collection) {
+				case "audio_metadata" -> {
+					links.put("__name__", workflowIds);
+					links.put("recordingId", workflowIds);
+				}
+				case "summaries", "qualityReports" -> links.put("recordingId", recordingIds);
+				case "summaryKeyPoints", "warningIndicators" -> links.put("summaryId", summaryIds);
+				case "warningMappings", "warningCandidates", "warningDisplayReceipts" ->
+					links.put("recordingId", recordingIds);
+				case "transcriptSegments" -> {
+					links.put("recordingId", recordingIds);
+					links.put("sourceFileId", sourceIds);
+				}
+				default -> links.put("jobId", workflowIds);
+			}
+			List<Map<String, Object>> rows = firebase.queryValidationExportEvidence(collection, links, remaining);
+			remaining -= rows.size();
+			if (collection.equals("sourceFiles"))
+				collectIds(rows, "sourceFileId", sourceIds);
+			if (collection.equals("summaries"))
+				collectIds(rows, "summaryId", summaryIds);
+			datasets.put(collection, rows.stream().map(row -> {
+				Map<String, Object> clean = sanitize(row, includeText);
+				if (!requested.contains(14))
+					clean.remove("transcriptSegments");
+				return clean;
+			}).toList());
 		}
 		List<Map<String, Object>> issues = new ArrayList<>();
 		for (Map<String, Object> report : datasets.get("qualityReports"))
@@ -115,6 +145,9 @@ public class ValidationExportController {
 		datasets.put("qualityIssues", issues);
 		Map<String, Object> manifest = new LinkedHashMap<>();
 		manifest.put("schemaVersion", 2);
+		manifest.put("exportedCollections", selected);
+		manifest.put("eventLimit", 5000);
+		manifest.put("evidenceRowLimit", 10000);
 		manifest.put("from", from);
 		manifest.put("to", to);
 		manifest.put("clientSource", clientSource);
@@ -154,15 +187,18 @@ public class ValidationExportController {
 		manifest.put("conformanceRuleVersions", distinct(datasets, "conformanceRuleVersion"));
 		manifest.put("evaluatorVersions", List.of("module2-evaluator-v2"));
 		manifest.put("algorithmVersions", distinct(datasets, "algorithmVersion"));
-		manifest.put("counts", datasets.entrySet().stream().collect(
+		manifest.put("counts", datasets.entrySet().stream().filter(e -> selected.contains(e.getKey())).collect(
 				Collectors.toMap(Map.Entry::getKey, e -> e.getValue().size(), (a, b) -> a, LinkedHashMap::new)));
 		manifest.put("eventCounts", events.stream().collect(Collectors
 				.groupingBy(e -> String.valueOf(e.get("eventType")), LinkedHashMap::new, Collectors.counting())));
-		manifest.put("module3OutcomeMetrics", module3OutcomeMetrics(datasets));
-		manifest.put("module3MergeLatencyMetrics", module3MergeLatencyMetrics(datasets));
+		if (requested.contains(9))
+			manifest.put("module3OutcomeMetrics", module3OutcomeMetrics(datasets));
+		if (requested.contains(12))
+			manifest.put("module3MergeLatencyMetrics", module3MergeLatencyMetrics(datasets));
 		Map<String, String> hashes = new LinkedHashMap<>();
 		for (var d : datasets.entrySet())
-			hashes.put(d.getKey(), ValidationEventService.digest(json.writeValueAsString(normalize(d.getValue()))));
+			if (selected.contains(d.getKey()))
+				hashes.put(d.getKey(), ValidationEventService.digest(json.writeValueAsString(normalize(d.getValue()))));
 		manifest.put("sha256", hashes);
 		manifest.put("exportBindingHash", ValidationEventService.digest(json.writeValueAsString(hashes)));
 		List<String> incomplete = new ArrayList<>(incompleteWorkflowIds(datasets));
@@ -175,10 +211,11 @@ public class ValidationExportController {
 		Map<Integer, String> statuses = module1Statuses(datasets);
 		statuses.putAll(module2Statuses(datasets));
 		statuses.putAll(module3Statuses(datasets));
+		statuses.keySet().retainAll(requested);
 		manifest.put("objectiveEvidenceStatus", statuses);
 		Map<String, String> researchStatuses = new LinkedHashMap<>();
 		for (var entry : Map.of("R1", 1, "R3", 3, "R4", 4, "R5", 5, "R8", 10, "R9", 11, "R11", 13).entrySet())
-			researchStatuses.put(entry.getKey(), statuses.getOrDefault(entry.getValue(), "NO_APPLICABLE_RECORDS"));
+			researchStatuses.put(entry.getKey(), statuses.getOrDefault(entry.getValue(), "NOT_REQUESTED"));
 		for (String id : List.of("R2", "R6", "R7", "R10"))
 			researchStatuses.put(id, "PARTICIPANT_EVIDENCE_REQUIRED");
 		if ("REVIEWER_EVIDENCE_REQUIRED".equals(researchStatuses.get("R11")))
@@ -186,10 +223,14 @@ public class ValidationExportController {
 		manifest.put("retainedOutcomeEvidenceStatus", researchStatuses);
 		Map<String, String> uatStatuses = new LinkedHashMap<>();
 		for (var entry : Map.of("UAT1", 2, "UAT2", 6, "UAT3", 7, "UAT4", 8, "UAT5", 9).entrySet())
-			uatStatuses.put(entry.getKey(), statuses.getOrDefault(entry.getValue(), "NO_APPLICABLE_RECORDS"));
+			uatStatuses.put(entry.getKey(), statuses.getOrDefault(entry.getValue(), "NOT_REQUESTED"));
 		manifest.put("functionalUatEvidenceStatus", uatStatuses);
-		manifest.put("objectiveIncompleteReasons", objectiveIncompleteReasons(datasets));
-		manifest.put("integrityIssues", integrityIssues(datasets));
+		Map<Integer, List<Map<String, Object>>> reasons = objectiveIncompleteReasons(datasets);
+		reasons.keySet().retainAll(requested);
+		manifest.put("objectiveIncompleteReasons", reasons);
+		manifest.put("integrityIssues",
+				integrityIssues(datasets, requested.stream().anyMatch(List.of(10, 11, 13)::contains)));
+		datasets.keySet().removeIf(name -> !selected.contains(name));
 		if ("jsonl".equals(format)) {
 			StringBuilder out = new StringBuilder(
 					json.writeValueAsString(Map.of("dataset", "manifest", "data", manifest))).append('\n');
@@ -211,6 +252,29 @@ public class ValidationExportController {
 		return ResponseEntity.ok().header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=validation-export.zip")
 				.contentType(MediaType.parseMediaType("application/zip")).body(bytes.toByteArray());
 	}
+	private void collectIds(List<Map<String, Object>> rows, String field, Set<String> target) {
+		rows.stream().map(row -> row.get(field)).filter(String.class::isInstance).map(String.class::cast)
+				.forEach(target::add);
+	}
+
+	@org.springframework.web.bind.annotation.ExceptionHandler(org.springframework.web.server.ResponseStatusException.class)
+	public ResponseEntity<Map<String, Object>> exportRequestError(
+			org.springframework.web.server.ResponseStatusException ex) {
+		return ResponseEntity.status(ex.getStatusCode()).body(Map.of("message", ex.getReason()));
+	}
+
+	@org.springframework.web.bind.annotation.ExceptionHandler(edu.cit.audioscholar.exception.FirestoreInteractionException.class)
+	public ResponseEntity<Map<String, Object>> exportDatabaseError(
+			edu.cit.audioscholar.exception.FirestoreInteractionException ex) {
+		boolean quota = false;
+		for (Throwable cause = ex; cause != null; cause = cause.getCause())
+			quota |= cause instanceof com.google.api.gax.rpc.ResourceExhaustedException
+					|| io.grpc.Status.fromThrowable(cause).getCode() == io.grpc.Status.Code.RESOURCE_EXHAUSTED;
+		return ResponseEntity.status(quota ? 429 : 503).body(Map.of("message", quota
+				? "Firestore quota exhausted. Check project usage and retry when quota is available. No export was produced."
+				: "Firestore export query failed. Check database availability and required indexes. No export was produced."));
+	}
+
 	private Map<String, Object> sanitize(Map<?, ?> source, boolean includeText) {
 		Map<String, Object> row = new LinkedHashMap<>();
 		for (var e : source.entrySet()) {
@@ -234,9 +298,25 @@ public class ValidationExportController {
 		result.put(10, List.of("events", "sourceKeyPoints", "mergedKeyPointLineage", "summaries", "summaryKeyPoints"));
 		result.put(11, List.of("events", "semanticDecisions", "sourceKeyPoints", "multiSourceGroupCoverage",
 				"mergedKeyPointLineage"));
-		result.put(12, List.of("events", "multiSourceJobs", "sourceFiles")); // DP: historical event tag
+		result.put(12, List.of("events", "multiSourceJobs", "sourceFiles", "multiSourceStageTimings")); // DP:
+																										// historical
+																										// event tag
 		result.put(13, List.of("events", "sourceAttributions", "sourceKeyPoints", "summaries", "summaryKeyPoints"));
 		result.put(14, List.of("events", "crossSourceAlignments", "transcriptSegments")); // source evidence only
+		for (int code : List.of(3, 4, 5, 6, 7, 8, 14)) {
+			Set<String> collections = new LinkedHashSet<>(result.get(code));
+			collections.add("sourceFiles");
+			if (code == 7 || code == 8)
+				collections.addAll(List.of("qualityReports", "qualityIssues", "summaries"));
+			result.put(code, List.copyOf(collections));
+		}
+		for (int code : List.of(10, 11, 13)) {
+			Set<String> collections = new LinkedHashSet<>(result.get(code));
+			collections.addAll(List.of("sourceFiles", "summaries", "summaryKeyPoints", "mergedSummaries",
+					"sourceKeyPoints", "semanticDecisions", "mergedKeyPointLineage", "sourceAttributions",
+					"multiSourceStageRuns", "multiSourceGroupCoverage"));
+			result.put(code, List.copyOf(collections));
+		}
 		return result;
 	}
 
@@ -521,6 +601,10 @@ public class ValidationExportController {
 	}
 
 	private List<String> integrityIssues(Map<String, List<Map<String, Object>>> datasets) {
+		return integrityIssues(datasets, true);
+	}
+
+	private List<String> integrityIssues(Map<String, List<Map<String, Object>>> datasets, boolean reviewMerge) {
 		List<String> issues = new ArrayList<>();
 		Set<Object> qualityReportIds = datasets.get("qualityReports").stream().map(r -> r.get("reportId"))
 				.collect(Collectors.toSet());
@@ -563,6 +647,8 @@ public class ValidationExportController {
 				issues.add("attribution:" + attribution.get("attributionId") + ":missing-status");
 			else if (!sourceIds.contains(attribution.get("sourceFileId")))
 				issues.add("attribution:" + attribution.get("attributionId") + ":invalid-source");
+		if (!reviewMerge)
+			return issues;
 		for (Map<String, Object> job : datasets.get("multiSourceJobs")) {
 			if (!"COMPLETE".equals(job.get("status")))
 				continue;

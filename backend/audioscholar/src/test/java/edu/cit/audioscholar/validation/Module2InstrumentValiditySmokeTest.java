@@ -1,6 +1,9 @@
 package edu.cit.audioscholar.validation;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -64,7 +67,9 @@ class Module2InstrumentValiditySmokeTest {
 
 		FirebaseService firebase = mock(FirebaseService.class);
 		Map<String, List<Map<String, Object>>> data = datasets(report, issue);
-		when(firebase.getAllData(anyString()))
+		when(firebase.queryValidationExportEvents(any(), any(), anyString(), anyInt()))
+				.thenAnswer(invocation -> firebase.queryValidationExportEvidence("validationEvents", Map.of(), 5000));
+		when(firebase.queryValidationExportEvidence(anyString(), anyMap(), anyInt()))
 				.thenAnswer(invocation -> data.getOrDefault(invocation.getArgument(0), List.of()));
 		ValidationExportController controller = new ValidationExportController(firebase, json);
 		byte[] bytes = controller.export("2026-10-18T00:00:00Z", "2026-10-19T00:00:00Z", null, "WEB", "jsonl", false)
