@@ -24,6 +24,7 @@ import org.springframework.stereotype.Service;
 
 import com.google.cloud.Timestamp;
 
+import edu.cit.audioscholar.exception.DeferredProcessingException;
 import edu.cit.audioscholar.exception.GeminiQuotaTimeoutException;
 import edu.cit.audioscholar.exception.GeminiRateLimitException;
 import edu.cit.audioscholar.exception.NonRetryableTaskException;
@@ -58,7 +59,13 @@ public class TranscriptionOrchestrator {
 
 	public String transcribe(String metadataId, Path source, Path workDirectory) throws IOException {
 		long deadlineNanos = System.nanoTime() + jobTimeout.toNanos();
-		List<AudioChunk> chunks = chunkingService.prepareChunks(source, workDirectory);
+		edu.cit.audioscholar.model.AudioMetadata metadata = firebaseService.getAudioMetadataById(metadataId);
+		boolean deepgram = metadata != null
+				&& "DEEPGRAM".equals(TranscriptionProviderSelection.stored(metadata.getTranscriptionProvider()));
+		List<AudioChunk> chunks = deepgram
+				? chunkingService.prepareChunks(source, workDirectory, Duration.ofMinutes(8), Duration.ofMinutes(6),
+						Duration.ofMinutes(9))
+				: chunkingService.prepareChunks(source, workDirectory);
 		Map<Integer, TranscriptChunk> persisted = new HashMap<>();
 		for (TranscriptChunk chunk : chunkRepository.findAll(metadataId)) {
 			persisted.put(chunk.getIndex(), chunk);
@@ -96,6 +103,9 @@ public class TranscriptionOrchestrator {
 					if (e.getCause() instanceof NonRetryableTaskException nonRetryable) {
 						throw nonRetryable;
 					}
+					if (e.getCause() instanceof DeferredProcessingException deferred) {
+						throw deferred;
+					}
 					throw unwrap(e);
 				}
 			}
@@ -116,6 +126,23 @@ public class TranscriptionOrchestrator {
 		}
 		ordered.sort(Comparator.comparingInt(TranscriptChunk::getIndex));
 		updateProgress(metadataId, "MERGING_TRANSCRIPT", chunks.size(), chunks.size(), startedAt);
+		if (ordered.stream()
+				.allMatch(chunk -> "DEEPGRAM".equals(chunk.getProvider()) && !chunk.getTimedWords().isEmpty())) {
+			StringBuilder transcript = new StringBuilder();
+			long previousEnd = -1;
+			for (TranscriptChunk chunk : ordered) {
+				for (Map<String, Object> word : chunk.getTimedWords()) {
+					long start = ((Number) word.get("startMs")).longValue();
+					if (start < previousEnd)
+						continue;
+					if (!transcript.isEmpty())
+						transcript.append(' ');
+					transcript.append(word.get("text"));
+					previousEnd = ((Number) word.get("endMs")).longValue();
+				}
+			}
+			return transcript.toString();
+		}
 		return merge(ordered);
 	}
 
@@ -124,14 +151,28 @@ public class TranscriptionOrchestrator {
 		TranscriptChunk chunk = fromAudioChunk(audioChunk);
 		IOException lastFailure = null;
 		int attempt = 1;
-		while (attempt <= chunkMaxAttempts) {
+		int maxAttempts = provider instanceof SelectedTranscriptionProvider selected
+				&& "DEEPGRAM".equals(selected.name(metadataId)) ? 1 : chunkMaxAttempts;
+		while (attempt <= maxAttempts) {
 			chunk.setAttempts(attempt);
 			chunk.setStatus("RUNNING");
 			chunk.setError(null);
 			chunkRepository.save(metadataId, chunk);
 			try {
-				chunk.setText(provider.transcribe(audioChunk, metadataId));
-				chunk.setProvider(provider.name());
+				if (provider instanceof SelectedTranscriptionProvider selected) {
+					DeepgramTranscriptionProvider.Result result = selected.transcribeDetailed(audioChunk, metadataId);
+					chunk.setText(result.text());
+					chunk.setTimedWords(result.words().stream()
+							.map(word -> Map.<String, Object>of("text", word.text(), "startMs",
+									audioChunk.startMs() + word.startMs(), "endMs",
+									audioChunk.startMs() + word.endMs()))
+							.toList());
+				} else {
+					chunk.setText(provider.transcribe(audioChunk, metadataId));
+				}
+				chunk.setProvider(provider instanceof SelectedTranscriptionProvider selected
+						? selected.name(metadataId)
+						: provider.name());
 				chunk.setStatus(COMPLETE);
 				chunkRepository.save(metadataId, chunk);
 				updateProgress(metadataId, "TRANSCRIBING_CHUNKS", total, completed.incrementAndGet(), startedAt);
@@ -148,10 +189,10 @@ public class TranscriptionOrchestrator {
 				throw e;
 			} catch (IOException e) {
 				lastFailure = e;
-				chunk.setStatus(attempt == chunkMaxAttempts ? "FAILED" : "RETRYING");
+				chunk.setStatus(attempt == maxAttempts ? "FAILED" : "RETRYING");
 				chunk.setError(e.getMessage());
 				chunkRepository.save(metadataId, chunk);
-				if (attempt < chunkMaxAttempts) {
+				if (attempt < maxAttempts) {
 					sleepBeforeRetry(attempt);
 				}
 				attempt++;
@@ -170,13 +211,8 @@ public class TranscriptionOrchestrator {
 		Map<String, Object> updates = progressUpdates("WAITING_FOR_GEMINI_QUOTA", total, completed, startedAt);
 		updates.put("quotaRetryAt", Timestamp.of(java.util.Date.from(retryAt)));
 		firebaseService.updateDataWithMap(firebaseService.getAudioMetadataCollectionName(), metadataId, updates);
-		try {
-			Thread.sleep(waitMillis);
-		} catch (InterruptedException e) {
-			Thread.currentThread().interrupt();
-			throw new IOException("Quota wait was interrupted", e);
-		}
-		updateProgress(metadataId, "TRANSCRIBING_CHUNKS", total, completed, startedAt);
+		throw new DeferredProcessingException("WAITING_FOR_GEMINI_QUOTA", retryAt,
+				"Gemini quota unavailable until " + retryAt);
 	}
 
 	private void sleepBeforeRetry(int attempt) throws IOException {

@@ -29,6 +29,8 @@ import org.springframework.web.multipart.MultipartFile;
 import com.google.cloud.Timestamp;
 import com.google.cloud.firestore.FieldValue;
 
+import edu.cit.audioscholar.config.RabbitMQConfig;
+import edu.cit.audioscholar.dto.NhostUploadMessage;
 import edu.cit.audioscholar.exception.FirestoreInteractionException;
 import edu.cit.audioscholar.exception.InvalidAudioFileException;
 import edu.cit.audioscholar.model.AudioMetadata;
@@ -37,14 +39,16 @@ import edu.cit.audioscholar.model.ProcessingStatus;
 
 @Service
 public class AudioProcessingService {
+	@org.springframework.beans.factory.annotation.Autowired(required = false)
+	private TranscriptionProviderSelection transcriptionSelection;
 
 	private static final Logger log = LoggerFactory.getLogger(AudioProcessingService.class);
 	private static final String CACHE_METADATA_BY_ID = "audioMetadataById";
 	private static final String CACHE_METADATA_BY_USER = "audioMetadataByUser";
 
 	private final FirebaseService firebaseService;
-	private final SupabaseStorageService storageService;
-	private final PortfolioAsyncProcessingService portfolioAsyncProcessingService;
+	private final NhostStorageService storageService;
+	private final ConfirmedRabbitPublisher confirmedRabbitPublisher;
 	private final LearningMaterialRecommenderService learningMaterialRecommenderService;
 	private final RecordingService recordingService;
 	private final AudioProcessingGuardrailService guardrailService;
@@ -53,18 +57,19 @@ public class AudioProcessingService {
 	private final Path tempFileDir;
 	@SuppressWarnings("unused")
 	private final CacheManager cacheManager;
+	private final ValidationEventService validationEvents;
 
-	public AudioProcessingService(FirebaseService firebaseService, SupabaseStorageService storageService,
-			PortfolioAsyncProcessingService portfolioAsyncProcessingService,
+	public AudioProcessingService(FirebaseService firebaseService, NhostStorageService storageService,
+			ConfirmedRabbitPublisher confirmedRabbitPublisher,
 			LearningMaterialRecommenderService learningMaterialRecommenderService, RecordingService recordingService,
 			AudioProcessingGuardrailService guardrailService,
 			@Value("${spring.servlet.multipart.max-file-size}") String maxFileSizeValue,
 			@Value("${app.temp-min-free-space:100MB}") String tempMinFreeSpaceValue,
 			@Value("${app.temp-file-dir}") String tempFileDirStr, CacheManager cacheManager,
-			ObjectMapper objectMapper) {
+			ValidationEventService validationEvents) {
 		this.firebaseService = firebaseService;
 		this.storageService = storageService;
-		this.portfolioAsyncProcessingService = portfolioAsyncProcessingService;
+		this.confirmedRabbitPublisher = confirmedRabbitPublisher;
 		this.learningMaterialRecommenderService = learningMaterialRecommenderService;
 		this.recordingService = recordingService;
 		this.guardrailService = guardrailService;
@@ -81,6 +86,7 @@ public class AudioProcessingService {
 		}
 
 		this.cacheManager = cacheManager;
+		this.validationEvents = validationEvents;
 	}
 
 	private long getMaxFileSizeInBytes() {
@@ -91,6 +97,20 @@ public class AudioProcessingService {
 	public AudioMetadata queueFilesForUpload(MultipartFile audioFile, @Nullable MultipartFile powerpointFile,
 			@Nullable String title, @Nullable String description, String outputType, String userId)
 			throws IOException, InvalidAudioFileException, FirestoreInteractionException {
+		return queueFilesForUpload(audioFile, powerpointFile, title, description, outputType, userId, null);
+	}
+
+	public AudioMetadata queueFilesForUpload(MultipartFile audioFile, @Nullable MultipartFile powerpointFile,
+			@Nullable String title, @Nullable String description, String outputType, String userId, String clientHeader)
+			throws IOException, InvalidAudioFileException, FirestoreInteractionException {
+
+		return queueFilesForUpload(audioFile, powerpointFile, title, description, outputType, userId, clientHeader,
+				null);
+	}
+
+	public AudioMetadata queueFilesForUpload(MultipartFile audioFile, @Nullable MultipartFile powerpointFile,
+			@Nullable String title, @Nullable String description, String outputType, String userId, String clientHeader,
+			String uploadKey) throws IOException {
 
 		log.info("Queueing files for upload: Audio: {}, PowerPoint: {}, Title: {}, User: {}",
 				audioFile.getOriginalFilename(),
@@ -129,15 +149,18 @@ public class AudioProcessingService {
 			}
 			tempAudioPath = saveTemporaryFile(audioFile, "audio");
 			log.info("Audio file saved temporarily to: {}", tempAudioPath.toAbsolutePath());
-			AudioProcessingGuardrailService.GuardrailResult audioGuardrail = guardrailService
-					.validateAudioFile(tempAudioPath, audioFile.getOriginalFilename());
+			AudioProcessingGuardrailService.GuardrailResult audioGuardrail = guardrailService.validateAudioFile(
+					tempAudioPath, audioFile.getOriginalFilename(),
+					transcriptionSelection == null ? "GEMINI" : transcriptionSelection.selected());
 
 			if (powerpointFile != null) {
 				tempPptxPath = saveTemporaryFile(powerpointFile, "pptx");
 				log.info("PowerPoint file saved temporarily to: {}", tempPptxPath.toAbsolutePath());
 			}
 
-			String metadataId = UUID.randomUUID().toString();
+			String metadataId = StringUtils.hasText(uploadKey)
+					? UploadIdentity.id("single-source", userId, uploadKey)
+					: UUID.randomUUID().toString();
 			log.info("Generated metadataId: {} for upload by user {}", metadataId, userId);
 
 			initialMetadata = new AudioMetadata();
@@ -147,9 +170,16 @@ public class AudioProcessingService {
 			initialMetadata.setLastUpdated(Timestamp.of(new Date()));
 			initialMetadata.setStatus(ProcessingStatus.UPLOAD_PENDING);
 			initialMetadata.setOutputType(selectedOutputType.name());
+			initialMetadata.setClientSource(ValidationEventService.clientSource(clientHeader));
+			initialMetadata.setTranscriptionProvider(
+					transcriptionSelection == null ? "GEMINI" : transcriptionSelection.selected());
 			initialMetadata.setTranscriptionComplete(false);
 			initialMetadata.setPdfConversionComplete(false);
 			initialMetadata.setRecordingId(metadataId);
+			initialMetadata.setProcessingAttempt(1);
+			initialMetadata.setAttemptId(metadataId + ":1");
+			if ("WEB".equals(initialMetadata.getClientSource()) && validationEvents.isEnabled())
+				initialMetadata.setStudySessionId(UUID.randomUUID().toString());
 
 			String originalAudioFilename = StringUtils.cleanPath(
 					Objects.requireNonNull(audioFile.getOriginalFilename(), "Audio filename cannot be null"));
@@ -206,6 +236,10 @@ public class AudioProcessingService {
 
 				firebaseService.saveData(firebaseService.getAudioMetadataCollectionName(), metadataId,
 						initialMetadata.toMap());
+				validationEvents.emit(metadataId, "SINGLE_SOURCE", initialMetadata.getClientSource(),
+						"CONFIG_CONFIRMED", List.of(2), "initial",
+						Map.of("recordingId", metadataId, "outputType", selectedOutputType.name()),
+						firebaseService.getAudioMetadataCollectionName());
 				log.info("Initial metadata (ID: {}) saved to Firestore with status UPLOAD_PENDING.", metadataId);
 			} catch (Exception e) {
 				log.error("Firestore error saving initial metadata for user {}: {}", userId, e.getMessage(), e);
@@ -215,11 +249,21 @@ public class AudioProcessingService {
 			}
 
 			try {
+				validationEvents.emit(metadataId, "SINGLE_SOURCE", initialMetadata.getClientSource(),
+						"PROCESSING_STARTED", List.of(2, 6), initialMetadata.getAttemptId(), Map.of("recordingId",
+								metadataId, "attemptId", initialMetadata.getAttemptId(), "processingAttempt", 1),
+						firebaseService.getAudioMetadataCollectionName());
 				initialMetadata = updateMetadataStatus(metadataId, userId, ProcessingStatus.UPLOAD_IN_PROGRESS, null,
 						false);
-				portfolioAsyncProcessingService.processUploadAsync(metadataId, tempAudioPath, tempPptxPath,
-						originalAudioFilename, originalAudioContentType, originalPptxFilename, originalPptxContentType);
-				log.info("Started bounded async demo processing. Metadata ID: {}, User ID: {}", metadataId, userId);
+				publishUploadMessage(RabbitMQConfig.UPLOAD_AUDIO_ROUTING_KEY,
+						new NhostUploadMessage(metadataId, "audio", tempAudioPath.toAbsolutePath().toString(),
+								originalAudioFilename, originalAudioContentType));
+				if (tempPptxPath != null) {
+					publishUploadMessage(RabbitMQConfig.UPLOAD_PPTX_ROUTING_KEY,
+							new NhostUploadMessage(metadataId, "powerpoint", tempPptxPath.toAbsolutePath().toString(),
+									originalPptxFilename, originalPptxContentType));
+				}
+				log.info("Queued Nhost upload processing. Metadata ID: {}, User ID: {}", metadataId, userId);
 				return initialMetadata;
 
 			} catch (RuntimeException e) {
@@ -231,8 +275,9 @@ public class AudioProcessingService {
 						failureUpdates.put("status", ProcessingStatus.FAILED);
 						failureUpdates.put("failureReason", "Failed to start async processing: " + e.getMessage());
 						failureUpdates.put("lastUpdated", Timestamp.of(new Date()));
-						firebaseService.updateData(firebaseService.getAudioMetadataCollectionName(), initialMetadata.getId(),
-								failureUpdates);
+						firebaseService.updateData(firebaseService.getAudioMetadataCollectionName(),
+								initialMetadata.getId(), failureUpdates);
+						validationEvents.emitAttemptTerminal(initialMetadata.getId(), ProcessingStatus.FAILED);
 					} catch (Exception updateEx) {
 						log.error("Failed to update metadata {} status to FAILED after async startup error: {}",
 								initialMetadata.getId(), updateEx.getMessage(), updateEx);
@@ -255,6 +300,10 @@ public class AudioProcessingService {
 			deleteTemporaryFile(tempPptxPath);
 			throw e;
 		}
+	}
+
+	private void publishUploadMessage(String routingKey, NhostUploadMessage message) {
+		confirmedRabbitPublisher.publishToProcessingExchange(routingKey, message);
 	}
 
 	private void validateMultipartFile(MultipartFile file, String fileTypeLabel, String userId)
@@ -354,6 +403,7 @@ public class AudioProcessingService {
 	public boolean deleteAudioMetadata(String metadataId) {
 		log.info("Initiating cascading delete for AudioMetadata ID: {}", metadataId);
 		AudioMetadata metadata = null;
+		boolean cleanupFailed = false;
 		try {
 			metadata = getAudioMetadataById(metadataId);
 
@@ -361,6 +411,9 @@ public class AudioProcessingService {
 				log.warn("AudioMetadata not found for ID: {}. Cannot perform deletion.", metadataId);
 				return false;
 			}
+
+			firebaseService.markProcessingCancelled(firebaseService.getAudioMetadataCollectionName(), metadataId,
+					metadata.getUserId(), true, true);
 
 			String nhostFileId = metadata.getNhostFileId();
 			String recordingId = metadata.getRecordingId();
@@ -372,6 +425,7 @@ public class AudioProcessingService {
 					storageService.deleteFile(nhostFileId);
 					log.info("Successfully requested deletion of Nhost file ID: {}", nhostFileId);
 				} catch (Exception e) {
+					cleanupFailed = true;
 					log.error("Failed to delete Nhost file ID {} for metadata {}. Error: {}", nhostFileId, metadataId,
 							e.getMessage());
 				}
@@ -387,6 +441,7 @@ public class AudioProcessingService {
 					storageService.deleteFile(nhostPptxFileId);
 					log.info("Successfully requested deletion of PowerPoint Nhost file ID: {}", nhostPptxFileId);
 				} catch (Exception e) {
+					cleanupFailed = true;
 					log.error("Failed to delete PowerPoint Nhost file ID {} for metadata {}. Error: {}",
 							nhostPptxFileId, metadataId, e.getMessage());
 				}
@@ -403,6 +458,7 @@ public class AudioProcessingService {
 					log.info("Successfully requested deletion of generated PDF Nhost file ID: {}",
 							generatedPdfNhostFileId);
 				} catch (Exception e) {
+					cleanupFailed = true;
 					log.error("Failed to delete generated PDF Nhost file ID {} for metadata {}. Error: {}",
 							generatedPdfNhostFileId, metadataId, e.getMessage());
 				}
@@ -419,6 +475,7 @@ public class AudioProcessingService {
 					log.info("Successfully initiated deletion for Learning Recommendations for Recording ID: {}",
 							recordingId);
 				} catch (Exception e) {
+					cleanupFailed = true;
 					log.error(
 							"Failed to delete Learning Recommendations for Recording ID {} for metadata {}. Error: {}",
 							recordingId, metadataId, e.getMessage());
@@ -431,6 +488,7 @@ public class AudioProcessingService {
 					recordingService.deleteRecording(recordingId);
 					log.info("Successfully initiated deletion for Recording ID: {}", recordingId);
 				} catch (Exception e) {
+					cleanupFailed = true;
 					log.error(
 							"Failed to delete Recording ID {} (and potentially related data) for metadata {}. Error: {}",
 							recordingId, metadataId, e.getMessage());
@@ -440,6 +498,9 @@ public class AudioProcessingService {
 						"No RecordingId found in metadata {}. Cannot delete associated Recording, Summary, or Recommendations.",
 						metadataId);
 			}
+
+			if (cleanupFailed)
+				return false;
 
 			log.info("Attempting to delete AudioMetadata document ID: {}", metadataId);
 			firebaseService.deleteData(firebaseService.getAudioMetadataCollectionName(), metadataId);

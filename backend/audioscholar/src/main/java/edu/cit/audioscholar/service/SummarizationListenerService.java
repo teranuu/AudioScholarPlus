@@ -4,8 +4,11 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Date;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -20,7 +23,6 @@ import java.util.regex.Pattern;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.amqp.rabbit.annotation.RabbitListener;
-import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.cache.Cache;
 import org.springframework.cache.CacheManager;
@@ -35,12 +37,16 @@ import com.google.cloud.Timestamp;
 import com.google.cloud.firestore.FieldValue;
 
 import edu.cit.audioscholar.config.RabbitMQConfig;
+import edu.cit.audioscholar.exception.DeferredProcessingException;
 import edu.cit.audioscholar.exception.FirestoreInteractionException;
+import edu.cit.audioscholar.exception.GeminiBudgetExceededException;
 import edu.cit.audioscholar.model.AudioMetadata;
 import edu.cit.audioscholar.model.Flashcard;
 import edu.cit.audioscholar.model.ProcessingStatus;
 import edu.cit.audioscholar.model.Recording;
 import edu.cit.audioscholar.model.Summary;
+import edu.cit.audioscholar.model.SummaryKeyPoint;
+import edu.cit.audioscholar.model.TranscriptSegment;
 import edu.cit.audioscholar.util.RobustTaskExecutor;
 
 @Service
@@ -56,14 +62,17 @@ public class SummarizationListenerService {
 	private final CacheManager cacheManager;
 	private final ObjectMapper objectMapper;
 	private final Path tempDir;
-	private final LearningMaterialRecommenderService recommenderService;
 	private final RecordingService recordingService;
-	private final RabbitTemplate rabbitTemplate;
+	private final ConfirmedRabbitPublisher confirmedRabbitPublisher;
 	private final RobustTaskExecutor robustTaskExecutor;
 	private final TranscriptClarityService transcriptClarityService;
+	private final ProcessingStageClaimService stageClaimService;
+	private final WarningIndicatorService warningIndicatorService;
 	private final Map<String, Long> processedMessageIds = new ConcurrentHashMap<>();
 	private final Map<String, Lock> metadataLocks = new ConcurrentHashMap<>();
 	private static final long MESSAGE_ID_EXPIRATION_TIME = 10 * 60 * 1000;
+	@org.springframework.beans.factory.annotation.Autowired(required = false)
+	private ValidationEventService validationEvents;
 
 	@Value("${gemini.summarization.max-attempts:2}")
 	private int summarizationMaxAttempts;
@@ -74,9 +83,21 @@ public class SummarizationListenerService {
 	public SummarizationListenerService(FirebaseService firebaseService, GeminiService geminiService,
 			NhostStorageService nhostStorageService, @Lazy SummaryService summaryService, CacheManager cacheManager,
 			ObjectMapper objectMapper, @Value("${app.temp-file-dir:./temp_files}") String tempDirStr,
-			@Lazy LearningMaterialRecommenderService recommenderService, @Lazy RecordingService recordingService,
-			RabbitTemplate rabbitTemplate, RobustTaskExecutor robustTaskExecutor,
-			TranscriptClarityService transcriptClarityService) {
+			@Lazy RecordingService recordingService, ConfirmedRabbitPublisher confirmedRabbitPublisher,
+			RobustTaskExecutor robustTaskExecutor, TranscriptClarityService transcriptClarityService,
+			ProcessingStageClaimService stageClaimService) {
+		this(firebaseService, geminiService, nhostStorageService, summaryService, cacheManager, objectMapper,
+				tempDirStr, recordingService, confirmedRabbitPublisher, robustTaskExecutor, transcriptClarityService,
+				stageClaimService, null);
+	}
+
+	@org.springframework.beans.factory.annotation.Autowired
+	public SummarizationListenerService(FirebaseService firebaseService, GeminiService geminiService,
+			NhostStorageService nhostStorageService, @Lazy SummaryService summaryService, CacheManager cacheManager,
+			ObjectMapper objectMapper, @Value("${app.temp-file-dir:./temp_files}") String tempDirStr,
+			@Lazy RecordingService recordingService, ConfirmedRabbitPublisher confirmedRabbitPublisher,
+			RobustTaskExecutor robustTaskExecutor, TranscriptClarityService transcriptClarityService,
+			ProcessingStageClaimService stageClaimService, @Lazy WarningIndicatorService warningIndicatorService) {
 		this.firebaseService = firebaseService;
 		this.geminiService = geminiService;
 		this.nhostStorageService = nhostStorageService;
@@ -84,11 +105,12 @@ public class SummarizationListenerService {
 		this.cacheManager = cacheManager;
 		this.objectMapper = objectMapper;
 		this.tempDir = Paths.get(tempDirStr);
-		this.recommenderService = recommenderService;
 		this.recordingService = recordingService;
-		this.rabbitTemplate = rabbitTemplate;
+		this.confirmedRabbitPublisher = confirmedRabbitPublisher;
 		this.robustTaskExecutor = robustTaskExecutor;
 		this.transcriptClarityService = transcriptClarityService;
+		this.stageClaimService = stageClaimService;
+		this.warningIndicatorService = warningIndicatorService;
 		try {
 			Files.createDirectories(this.tempDir);
 		} catch (IOException e) {
@@ -143,11 +165,22 @@ public class SummarizationListenerService {
 				messageId);
 
 		Lock lock = null;
+		boolean[] claimedByThisHandler = {false};
 
 		try {
 			lock = metadataLocks.computeIfAbsent(metadataId, k -> new ReentrantLock());
 			lock.lock();
 			log.debug("[{}] Acquired lock for summarization processing", metadataId);
+			ProcessingStageClaimService.ClaimResult claim = stageClaimService.claim(metadataId,
+					ProcessingStatus.SUMMARIZING, "SUMMARIZING", EnumSet.of(ProcessingStatus.SUMMARIZATION_QUEUED),
+					EnumSet.of(ProcessingStatus.SUMMARY_COMPLETE, ProcessingStatus.RECOMMENDATIONS_QUEUED,
+							ProcessingStatus.GENERATING_RECOMMENDATIONS, ProcessingStatus.COMPLETE,
+							ProcessingStatus.COMPLETED_WITH_WARNINGS, ProcessingStatus.FAILED));
+			if (!claim.claimed()) {
+				log.info("[{}] Skipping summarization because claim was not acquired: {}", metadataId, claim.reason());
+				return;
+			}
+			claimedByThisHandler[0] = true;
 
 			robustTaskExecutor.executeWithRetry(metadataId, "summarization", summarizationMaxAttempts,
 					summarizationRetryDelayMs, () -> {
@@ -170,8 +203,7 @@ public class SummarizationListenerService {
 								userId);
 
 						ProcessingStatus currentStatus = metadata.getStatus();
-						if (currentStatus == ProcessingStatus.SUMMARIZING
-								|| currentStatus == ProcessingStatus.SUMMARY_COMPLETE
+						if (currentStatus == ProcessingStatus.SUMMARY_COMPLETE
 								|| currentStatus == ProcessingStatus.RECOMMENDATIONS_QUEUED
 								|| currentStatus == ProcessingStatus.GENERATING_RECOMMENDATIONS
 								|| currentStatus == ProcessingStatus.COMPLETE
@@ -183,7 +215,20 @@ public class SummarizationListenerService {
 							return;
 						}
 
-						if (currentStatus != ProcessingStatus.SUMMARIZATION_QUEUED) {
+						if (currentStatus == ProcessingStatus.SUMMARIZING) {
+							if (claimedByThisHandler[0]) {
+								log.info("[{}] Continuing summarization retry already claimed by this handler.",
+										metadataId);
+							} else {
+								log.info(
+										"[{}] Summarization already in progress or complete (current status: {}). Skipping duplicate processing.",
+										metadataId, currentStatus);
+								return;
+							}
+						}
+
+						if (currentStatus != ProcessingStatus.SUMMARIZATION_QUEUED
+								&& !(currentStatus == ProcessingStatus.SUMMARIZING && claimedByThisHandler[0])) {
 							log.warn(
 									"[{}] Metadata status is not SUMMARIZATION_QUEUED (it's {}). Skipping summarization.",
 									metadataId, metadata.getStatus());
@@ -203,6 +248,7 @@ public class SummarizationListenerService {
 						}
 						String annotatedTranscript = transcriptClarityService.annotateTranscript(transcript,
 								transcriptSegments);
+						claimedByThisHandler[0] = true;
 
 						String googleFilesApiPdfUri = metadata.getGoogleFilesApiPdfUri();
 						if (googleFilesApiPdfUri != null && !googleFilesApiPdfUri.isBlank()) {
@@ -224,7 +270,8 @@ public class SummarizationListenerService {
 						}
 
 						String convertApiPdfUrl = metadata.getConvertApiPdfUrl();
-						if (convertApiPdfUrl != null && !convertApiPdfUrl.isBlank()) {
+						if (convertApiPdfUrl != null && !convertApiPdfUrl.isBlank()
+								&& !StringUtils.hasText(metadata.getGeneratedPdfUrl())) {
 							log.info("[{}] Found ConvertAPI PDF URL, using it for summarization: {}", metadataId,
 									convertApiPdfUrl);
 
@@ -272,8 +319,11 @@ public class SummarizationListenerService {
 							updateMetadataStatus(metadataId, userId, ProcessingStatus.SUMMARIZING, null);
 
 							try {
+								long geminiStart = System.currentTimeMillis();
 								String summarizationJson = geminiService.generateTranscriptOnlySummary(
 										annotatedTranscript, metadataId, metadata.getOutputType());
+								log.info("[{}] Gemini summarization took {} ms", metadataId,
+										System.currentTimeMillis() - geminiStart);
 								processSummarizationResult(summarizationJson, metadataId, userId, metadata);
 							} catch (Exception e) {
 								throw new RuntimeException("Transcript-only summarization failed: " + e.getMessage(),
@@ -391,8 +441,11 @@ public class SummarizationListenerService {
 									metadataId);
 							updateMetadataStatus(metadataId, userId, ProcessingStatus.SUMMARIZING, null);
 							try {
+								long geminiStart = System.currentTimeMillis();
 								String summarizationJson = geminiService.generateTranscriptOnlySummary(
 										annotatedTranscript, metadataId, metadata.getOutputType());
+								log.info("[{}] Gemini summarization took {} ms", metadataId,
+										System.currentTimeMillis() - geminiStart);
 								processSummarizationResult(summarizationJson, metadataId, userId, metadata);
 							} catch (Exception e) {
 								throw new RuntimeException(
@@ -401,7 +454,27 @@ public class SummarizationListenerService {
 						}
 					});
 
+		} catch (DeferredProcessingException e) {
+			log.info("[{}] Deferring summarization retry until {} because {}", metadataId, e.getRetryAt(),
+					e.getMessage());
+			deferSummarization(metadataId, e);
 		} catch (RuntimeException e) {
+			DeferredProcessingException deferred = findCause(e, DeferredProcessingException.class);
+			if (deferred != null) {
+				log.info("[{}] Deferring summarization retry until {} because {}", metadataId, deferred.getRetryAt(),
+						deferred.getMessage());
+				deferSummarization(metadataId, deferred);
+				return;
+			}
+			GeminiBudgetExceededException budget = findCause(e, GeminiBudgetExceededException.class);
+			if (budget != null) {
+				DeferredProcessingException quotaDeferral = new DeferredProcessingException("WAITING_FOR_GEMINI_QUOTA",
+						budget.getRetryAt(), budget.getMessage());
+				log.info("[{}] Deferring summarization retry until {} because {}", metadataId,
+						quotaDeferral.getRetryAt(), quotaDeferral.getMessage());
+				deferSummarization(metadataId, quotaDeferral);
+				return;
+			}
 			log.error("[{}] Summarization failed after bounded retry handling: {}", metadataId, e.getMessage(), e);
 			updateMetadataStatus(metadataId, null, ProcessingStatus.SUMMARY_FAILED, e.getMessage());
 		} finally {
@@ -422,12 +495,17 @@ public class SummarizationListenerService {
 			}
 
 			log.debug("[{}] Attempting to parse summarization result as JSON...", metadataId);
+			long parseStart = System.currentTimeMillis();
 			JsonNode rootNode = objectMapper.readTree(summarizationJson);
 
 			// Check for error response from GeminiService
 			if (rootNode.has("error")) {
-				// Throw exception to trigger retry
-				throw new RuntimeException("Received error in summarization result: " + rootNode.toString());
+				String errorText = rootNode.toString();
+				if (isQuotaLikeError(errorText)) {
+					throw new DeferredProcessingException("WAITING_FOR_GEMINI_QUOTA", Instant.now().plusSeconds(60),
+							"Received retryable Gemini summarization error: " + errorText);
+				}
+				throw new RuntimeException("Received error in summarization result: " + errorText);
 			}
 
 			Map<String, Object> latestMetadataMap = firebaseService
@@ -494,7 +572,7 @@ public class SummarizationListenerService {
 					log.warn("[{}] First part does not contain text field", metadataId);
 				}
 			} else {
-				log.warn("[{}] Response does not have the expected candidates structure. Attempting direct parsing...",
+				log.info("[{}] Response does not have the expected candidates structure. Attempting direct parsing...",
 						metadataId);
 
 				if (rootNode.has("summaryText")) {
@@ -530,6 +608,7 @@ public class SummarizationListenerService {
 				throw new RuntimeException("Could not extract summaryText from Gemini summarization response");
 			}
 			flashcards = ensureReviewMaterialFlashcards(metadata.getOutputType(), flashcards, glossary);
+			log.info("[{}] Summary response parsing took {} ms", metadataId, System.currentTimeMillis() - parseStart);
 
 			log.info(
 					"[{}] Successfully extracted summary text (length: {}) and {} key points, {} topics, {} flashcards",
@@ -546,14 +625,11 @@ public class SummarizationListenerService {
 						metadata.getQualityReport());
 			}
 			String clarifiedSummaryText = transcriptClarityService.ensureClarityNotes(summaryText, transcriptSegments);
+			long summarySaveStart = System.currentTimeMillis();
 			Summary summary = createSummary(metadataId, userId, clarifiedSummaryText, keyPoints, topics, pdfContextUrl,
 					glossary, flashcards, metadata.getOutputType(), metadata, transcriptSegments);
-			try {
-				summaryService.updateSummary(summary);
-			} catch (Exception e) {
-				log.warn("[{}] Summary generated but new AudioScholar+ fields were not updated: {}", metadataId,
-						e.getMessage());
-			}
+			log.info("[{}] Summary Firestore save took {} ms", metadataId,
+					System.currentTimeMillis() - summarySaveStart);
 
 			Map<String, Object> updates = new HashMap<>();
 			updates.put("summaryId", summary.getSummaryId());
@@ -561,8 +637,6 @@ public class SummarizationListenerService {
 			updates.put("lastUpdated", Timestamp.now());
 			firebaseService.updateDataWithMap(firebaseService.getAudioMetadataCollectionName(), metadataId, updates);
 			log.info("[{}] Updated metadata with summaryId and set status to SUMMARY_COMPLETE", metadataId);
-
-			updateRecordingWithSummaryId(metadataId, summary.getSummaryId(), metadataId);
 
 			triggerRecommendations(metadataId, userId, metadataId, summary.getSummaryId());
 
@@ -602,21 +676,124 @@ public class SummarizationListenerService {
 		if (flashcards != null) {
 			summary.setFlashcards(flashcards);
 		}
+		List<Map<String, Object>> evidenceSegments = new ArrayList<>();
+		int segmentIndex = 0;
+		for (TranscriptSegment segment : transcriptSegments) {
+			String segmentId = ValidationEventService
+					.digest(metadataId + ":" + segmentIndex++ + ":" + segment.getText());
+			Map<String, Object> row = new HashMap<>();
+			row.put("segmentId", segmentId);
+			row.put("sourceFileId", metadataId);
+			row.put("recordingId", metadataId);
+			row.put("startMs", timestampMs(segment.getStartTime()));
+			row.put("endMs", timestampMs(segment.getEndTime()));
+			row.put("contentHash", ValidationEventService.digest(segment.getText() == null ? "" : segment.getText()));
+			row.put("textArtifactRef", "transcriptSegments/" + segmentId);
+			row.put("text", segment.getText());
+			firebaseService.saveData("transcriptSegments", segmentId, row);
+			evidenceSegments.add(row);
+		}
+		List<SummaryKeyPoint> structured = new ArrayList<>();
+		for (String text : summary.getKeyPoints()) {
+			SummaryKeyPoint point = new SummaryKeyPoint();
+			point.setSummaryId(summary.getSummaryId());
+			point.setText(text);
+			Map<String, Object> segment = bestEvidence(text, evidenceSegments);
+			if (segment != null) {
+				point.setSourceFileId(metadataId);
+				point.setSourceSegmentId((String) segment.get("segmentId"));
+				point.setSourceStartTime(formatMs(((Number) segment.get("startMs")).longValue()));
+				point.setSourceEndTime(formatMs(((Number) segment.get("endMs")).longValue()));
+			}
+			structured.add(point);
+		}
+		summary.setSummaryKeyPoints(structured);
+		for (Flashcard card : summary.getFlashcards()) {
+			Map<String, Object> segment = bestEvidence(card.getBack(), evidenceSegments);
+			if (segment != null) {
+				card.setSourceFileId(metadataId);
+				card.setSourceSegmentId((String) segment.get("segmentId"));
+				card.setSourceStartTime(formatMs(((Number) segment.get("startMs")).longValue()));
+				card.setSourceEndTime(formatMs(((Number) segment.get("endMs")).longValue()));
+			}
+		}
 		summary.setCreatedAt(new Date());
 		summary.setUpdatedAt(new Date());
 
 		try {
 			log.info("[{}] Saving summary with ID {} to Firestore", metadataId, summary.getSummaryId());
 			summaryService.createSummary(summary);
+			if (validationEvents != null)
+				validationEvents.emit(metadataId, "SINGLE_SOURCE",
+						ValidationEventService.clientSource(metadata.getClientSource()), "OUTPUT_GENERATED", List.of(1),
+						summary.getSummaryId(),
+						Map.of("recordingId", metadataId, "summaryId", summary.getSummaryId(), "outputType",
+								summary.getOutputType(), "summaryStatus", summary.getStatus(), "keyPointCount",
+								summary.getKeyPoints().size(), "topicCount", summary.getTopics().size(),
+								"glossaryCount", summary.getGlossary().size(), "flashcardCount",
+								summary.getFlashcards().size()),
+						firebaseService.getAudioMetadataCollectionName());
+			if (warningIndicatorService != null) {
+				try {
+					warningIndicatorService.generateWarningIndicators(summary.getSummaryId());
+				} catch (Exception warningFailure) {
+					log.error("[{}] Warning evidence generation failed for summary {}", metadataId,
+							summary.getSummaryId(), warningFailure);
+					firebaseService.updateDataWithMap(firebaseService.getAudioMetadataCollectionName(), metadataId,
+							Map.of("measurementIncomplete", true));
+				}
+			}
 			log.info("[{}] Successfully saved summary with ID {}", metadataId, summary.getSummaryId());
 		} catch (ExecutionException | InterruptedException e) {
 			log.error("[{}] Error saving summary to Firestore: {}", metadataId, e.getMessage(), e);
 			if (e instanceof InterruptedException) {
 				Thread.currentThread().interrupt();
 			}
+			throw new RuntimeException("Could not save summary to Firestore", e);
 		}
 
 		return summary;
+	}
+
+	private Map<String, Object> bestEvidence(String text, List<Map<String, Object>> segments) {
+		java.util.Set<String> wanted = words(text);
+		double best = 0;
+		Map<String, Object> result = null;
+		for (Map<String, Object> segment : segments) {
+			java.util.Set<String> common = new java.util.HashSet<>(wanted);
+			common.retainAll(words(String.valueOf(segment.get("text"))));
+			double score = wanted.isEmpty() ? 0 : (double) common.size() / wanted.size();
+			if (score > best) {
+				best = score;
+				result = segment;
+			}
+		}
+		return best > 0 ? result : null;
+	}
+	private java.util.Set<String> words(String text) {
+		java.util.Set<String> result = new java.util.HashSet<>();
+		if (text != null)
+			for (String word : text.toLowerCase().split("[^a-z0-9]+"))
+				if (word.length() > 2)
+					result.add(word);
+		return result;
+	}
+	private long timestampMs(String value) {
+		if (value == null)
+			return 0;
+		String[] p = value.split(":");
+		try {
+			long s = p.length == 2
+					? Long.parseLong(p[0]) * 60 + Long.parseLong(p[1])
+					: Long.parseLong(p[0]) * 3600 + Long.parseLong(p[1]) * 60 + Long.parseLong(p[2]);
+			return s * 1000;
+		} catch (Exception e) {
+			return 0;
+		}
+	}
+	private String formatMs(long value) {
+		long seconds = value / 1000;
+		return String.format("%02d:%02d", seconds / 60, seconds % 60);
 	}
 
 	private List<Flashcard> parseFlashcards(JsonNode root) {
@@ -688,57 +865,52 @@ public class SummarizationListenerService {
 		updateMetadataStatus(metadataId, userId, ProcessingStatus.RECOMMENDATIONS_QUEUED, null);
 
 		try {
-			log.info("[{}] Attempting direct call to recommender service with recordingId {} and summaryId {}",
-					metadataId, recordingId, summaryId);
-			recommenderService.generateAndSaveRecommendations(userId, recordingId, summaryId);
-			log.info("[{}] Successfully generated recommendations via direct call.", metadataId);
-
-			// Check current status. If recommender service set it to
-			// COMPLETED_WITH_WARNINGS, don't overwrite with COMPLETE
-			// However, since we don't fetch metadata again here, we can fetch or trust the
-			// service.
-			// But we are in the service layer.
-			// Recommender service now handles status updates for warnings.
-			// But if it returns success (empty list or list), we might be overwriting
-			// "COMPLETED_WITH_WARNINGS" with "COMPLETE" here.
-
-			// Let's check the status in Firestore before setting to COMPLETE
-			try {
-				Map<String, Object> currentMetadata = firebaseService
-						.getData(firebaseService.getAudioMetadataCollectionName(), metadataId);
-				if (currentMetadata != null) {
-					String currentStatusStr = (String) currentMetadata.get("status");
-					if (ProcessingStatus.COMPLETED_WITH_WARNINGS.name().equals(currentStatusStr)) {
-						log.info(
-								"[{}] Status was set to COMPLETED_WITH_WARNINGS by recommender. Not overwriting with COMPLETE.",
-								metadataId);
-					} else {
-						updateMetadataStatus(metadataId, userId, ProcessingStatus.COMPLETE, null);
-					}
-				} else {
-					updateMetadataStatus(metadataId, userId, ProcessingStatus.COMPLETE, null);
-				}
-			} catch (Exception fetchEx) {
-				log.warn("[{}] Could not fetch metadata to check status. Defaulting to COMPLETE.", metadataId);
-				updateMetadataStatus(metadataId, userId, ProcessingStatus.COMPLETE, null);
-			}
-
+			long enqueueStart = System.currentTimeMillis();
+			confirmedRabbitPublisher.publishToProcessingExchange(RabbitMQConfig.RECOMMENDATIONS_ROUTING_KEY,
+					recommendationMessage);
+			log.info("[{}] Sent message to recommendations queue in {} ms. Message details: {}", metadataId,
+					System.currentTimeMillis() - enqueueStart, recommendationMessage);
 		} catch (Exception e) {
-			log.error("[{}] Direct call to recommender failed: {}. Falling back to message queue.", metadataId,
-					e.getMessage());
-			try {
-				String messageJson = objectMapper.writeValueAsString(recommendationMessage);
-				rabbitTemplate.convertAndSend(RabbitMQConfig.PROCESSING_EXCHANGE_NAME,
-						RabbitMQConfig.RECOMMENDATIONS_ROUTING_KEY, messageJson);
-				log.info("[{}] Sent message to recommendations queue. Message details: {}", metadataId,
-						recommendationMessage);
-			} catch (Exception mqEx) {
-				log.error("[{}] CRITICAL: Failed to send message to recommendations queue after direct call failed: {}",
-						metadataId, mqEx.getMessage(), mqEx);
-				updateMetadataStatus(metadataId, userId, ProcessingStatus.FAILED, "Failed to queue recommendations");
-			}
+			log.error("[{}] CRITICAL: Failed to send message to recommendations queue: {}", metadataId, e.getMessage(),
+					e);
+			updateMetadataStatus(metadataId, userId, ProcessingStatus.FAILED, "Failed to queue recommendations");
 		}
 		invalidateCache(userId);
+	}
+
+	private void deferSummarization(String metadataId, DeferredProcessingException e) {
+		Map<String, Object> updates = new HashMap<>();
+		updates.put("status", ProcessingStatus.SUMMARIZATION_QUEUED.name());
+		updates.put("processingStage", e.getProcessingStage());
+		updates.put("failureReason", null);
+		updates.put("lastUpdated", Timestamp.now());
+		updates.put("quotaRetryAt",
+				Timestamp.ofTimeSecondsAndNanos(e.getRetryAt().getEpochSecond(), e.getRetryAt().getNano()));
+		firebaseService.updateDataWithMap(firebaseService.getAudioMetadataCollectionName(), metadataId, updates);
+
+		Map<String, String> retryMessage = new HashMap<>();
+		retryMessage.put("metadataId", metadataId);
+		retryMessage.put("messageId", UUID.randomUUID().toString());
+		Duration delay = Duration.between(Instant.now(), e.getRetryAt());
+		confirmedRabbitPublisher.publishToProcessingExchange(RabbitMQConfig.SUMMARIZATION_RETRY_ROUTING_KEY,
+				retryMessage, delay);
+	}
+
+	private boolean isQuotaLikeError(String errorText) {
+		String normalized = errorText == null ? "" : errorText.toLowerCase(java.util.Locale.ROOT);
+		return normalized.contains("quota") || normalized.contains("rate") || normalized.contains("429")
+				|| normalized.contains("temporarily unavailable") || normalized.contains("too many requests");
+	}
+
+	private <T extends Throwable> T findCause(Throwable failure, Class<T> type) {
+		Throwable current = failure;
+		while (current != null) {
+			if (type.isInstance(current)) {
+				return type.cast(current);
+			}
+			current = current.getCause();
+		}
+		return null;
 	}
 
 	private String extractNhostIdFromUrl(String url) {
@@ -783,6 +955,10 @@ public class SummarizationListenerService {
 
 		try {
 			firebaseService.updateData(firebaseService.getAudioMetadataCollectionName(), metadataId, updates);
+			if ((status == ProcessingStatus.SUMMARY_FAILED || status == ProcessingStatus.FAILED
+					|| status == ProcessingStatus.PROCESSING_HALTED_NO_SPEECH
+					|| status == ProcessingStatus.PROCESSING_HALTED_UNSUITABLE_CONTENT) && validationEvents != null)
+				validationEvents.emitAttemptTerminal(metadataId, status);
 
 			try {
 				Map<String, Object> updatedDataMap = firebaseService

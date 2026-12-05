@@ -10,6 +10,13 @@ public class TranscriptSegment {
 	private String endTime;
 	private String text;
 	private String clarityLabel;
+	private String timingBasis;
+	public String getTimingBasis() {
+		return timingBasis;
+	}
+	public void setTimingBasis(String value) {
+		timingBasis = value;
+	}
 	private List<String> qualityIssueTypes = new ArrayList<>();
 
 	public String getStartTime() {
@@ -58,6 +65,7 @@ public class TranscriptSegment {
 		map.put("endTime", endTime);
 		map.put("text", text);
 		map.put("clarityLabel", clarityLabel);
+		map.put("timingBasis", timingBasis);
 		map.put("qualityIssueTypes", qualityIssueTypes);
 		return map;
 	}
@@ -71,6 +79,7 @@ public class TranscriptSegment {
 		segment.endTime = (String) map.get("endTime");
 		segment.text = (String) map.get("text");
 		segment.clarityLabel = (String) map.get("clarityLabel");
+		segment.timingBasis = (String) map.get("timingBasis");
 		Object issueTypes = map.get("qualityIssueTypes");
 		if (issueTypes instanceof List<?> rawTypes) {
 			List<String> parsed = new ArrayList<>();

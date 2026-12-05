@@ -11,6 +11,7 @@ public class SourceFile {
 	private String sourceLabel;
 	private String sourceKind;
 	private String fileUrl;
+	private String storageObjectId;
 	private String fileType;
 	private String uploadStatus;
 	private String fileName;
@@ -22,6 +23,9 @@ public class SourceFile {
 	private String transcriptText;
 	private QualityReport qualityReport;
 	private Date createdAt = new Date();
+	private Date uploadCompletedAt;
+	private Date transcriptionCompletedAt;
+	private Date retrievedAt;
 
 	public String getSourceFileId() {
 		return sourceFileId;
@@ -52,6 +56,12 @@ public class SourceFile {
 	}
 	public void setFileUrl(String fileUrl) {
 		this.fileUrl = fileUrl;
+	}
+	public String getStorageObjectId() {
+		return storageObjectId;
+	}
+	public void setStorageObjectId(String storageObjectId) {
+		this.storageObjectId = storageObjectId;
 	}
 	public String getFileType() {
 		return fileType;
@@ -119,6 +129,24 @@ public class SourceFile {
 	public void setCreatedAt(Date createdAt) {
 		this.createdAt = createdAt;
 	}
+	public Date getUploadCompletedAt() {
+		return uploadCompletedAt;
+	}
+	public void setUploadCompletedAt(Date value) {
+		uploadCompletedAt = value;
+	}
+	public Date getTranscriptionCompletedAt() {
+		return transcriptionCompletedAt;
+	}
+	public void setTranscriptionCompletedAt(Date value) {
+		transcriptionCompletedAt = value;
+	}
+	public Date getRetrievedAt() {
+		return retrievedAt;
+	}
+	public void setRetrievedAt(Date retrievedAt) {
+		this.retrievedAt = retrievedAt;
+	}
 
 	public Map<String, Object> toMap() {
 		Map<String, Object> map = new HashMap<>();
@@ -127,6 +155,7 @@ public class SourceFile {
 		map.put("sourceLabel", sourceLabel);
 		map.put("sourceKind", sourceKind);
 		map.put("fileUrl", fileUrl);
+		map.put("storageObjectId", storageObjectId);
 		map.put("fileType", fileType);
 		map.put("uploadStatus", uploadStatus);
 		map.put("fileName", fileName);
@@ -135,9 +164,34 @@ public class SourceFile {
 		map.put("durationSeconds", durationSeconds);
 		map.put("estimatedGeminiAudioTokens", estimatedGeminiAudioTokens);
 		map.put("audioFingerprint", audioFingerprint);
-		map.put("transcriptText", transcriptText);
+		// Transcript content is stored in sourceTranscripts. Keeping another copy in
+		// this document can exceed Firestore's 1 MiB document limit.
 		map.put("qualityReport", qualityReport != null ? qualityReport.toMap() : null);
 		map.put("createdAt", createdAt);
+		map.put("uploadCompletedAt", uploadCompletedAt);
+		map.put("transcriptionCompletedAt", transcriptionCompletedAt);
+		map.put("retrievedAt", retrievedAt);
+		return map;
+	}
+
+	/**
+	 * Compact representation embedded in a multi-source job. Transcript and quality
+	 * artifacts live in their own collections and must not be duplicated into the
+	 * job document (Firestore documents are limited to 1 MiB).
+	 */
+	public Map<String, Object> toJobReferenceMap() {
+		Map<String, Object> map = new HashMap<>();
+		map.put("sourceFileId", sourceFileId);
+		map.put("jobId", jobId);
+		map.put("sourceLabel", sourceLabel);
+		map.put("sourceKind", sourceKind);
+		map.put("fileName", fileName);
+		map.put("contentType", contentType);
+		map.put("fileSize", fileSize);
+		map.put("durationSeconds", durationSeconds);
+		map.put("uploadStatus", uploadStatus);
+		map.put("uploadCompletedAt", uploadCompletedAt);
+		map.put("transcriptionCompletedAt", transcriptionCompletedAt);
 		return map;
 	}
 }

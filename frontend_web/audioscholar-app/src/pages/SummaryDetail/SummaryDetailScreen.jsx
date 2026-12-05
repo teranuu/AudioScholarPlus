@@ -1,3 +1,5 @@
+import QualityReportSection from '../../components/QualityReport/QualityReportSection';
+import { cancelProcessing } from '../../services/processingCancellation';
 import axios from 'axios';
 import React, { useEffect, useRef, useState } from 'react';
 import { useParams, useNavigate, Link } from 'react-router-dom';
@@ -12,12 +14,19 @@ import {
   getProcessingStatusCopy,
   isActiveProcessingStatus,
   isFailureProcessingStatus,
+  isTerminalProcessingStatus,
 } from '../../utils/processingStatus';
 import { Header } from '../Home/HomePage';
+import { emitExpandedWarningReceipts, emitVisibleWarningReceipts } from './warningExposure';
+import { TutorialPanel, useTutorial } from '../../tutorial/Tutorial';
+
+const timeToSeconds = (value) => String(value || '').split(':').reduce((seconds, part) => seconds * 60 + Number(part), 0);
 
 const DownloadIcon = () => <svg xmlns="http://www.w3.org/2000/svg" className="h-5 w-5 mr-1" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}><path strokeLinecap="round" strokeLinejoin="round" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" /></svg>;
 
 const METADATA_POLL_INTERVAL_MS = 15000;
+const METADATA_POLL_MAX_INTERVAL_MS = 60000;
+const METADATA_POLL_MAX_DURATION_MS = 30 * 60 * 1000;
 
 const canRetryProcessing = (recording) => {
   const statusUpper = recording?.status?.toUpperCase() ?? '';
@@ -170,14 +179,66 @@ const QualityWarningDetailsPanel = ({ warnings }) => {
   );
 };
 
-const QualityWarningIndicator = ({ warnings }) => {
-  const [expanded, setExpanded] = useState(false);
-  if (!warnings?.length) return null;
+const StudySessionCode = ({ value }) => {
+  if (!value) return null;
   return (
-    <span className="inline-flex flex-col align-middle">
+    <div className="rounded-md border border-blue-200 bg-blue-50 p-3 text-sm text-blue-900">
+      <div className="font-semibold">Validation study code</div>
+      <div className="mt-1 flex items-center gap-2">
+        <code className="break-all">{value}</code>
+        <button type="button" title="Copy study code" onClick={() => navigator.clipboard?.writeText(value)}
+          className="rounded p-1 hover:bg-blue-100"><FiCopy /></button>
+      </div>
+      <p className="mt-1 text-xs">Copy this anonymous code into the external questionnaire.</p>
+    </div>
+  );
+};
+
+const sendWarningDisplayReceipt = async (summaryId, warningId, displayState) => {
+  const token = localStorage.getItem('AuthToken');
+  if (!token || !summaryId || !warningId) return;
+  try {
+    await axios.post(
+      `${API_BASE_URL}api/summaries/${summaryId}/warning-indicators/${warningId}/display`,
+      { displayState },
+      { headers: { Authorization: `Bearer ${token}`, 'X-AudioScholar-Client': 'WEB' } },
+    );
+  } catch (error) {
+    // Exposure telemetry is intentionally best-effort and must never hide or break a warning.
+    console.debug('Warning display receipt was not recorded:', error);
+  }
+};
+
+const QualityWarningIndicator = ({ warnings, summaryId }) => {
+  const [expanded, setExpanded] = useState(false);
+  const badgeRef = useRef(null);
+  const visibleSent = useRef(new Set());
+  const expandedSent = useRef(new Set());
+
+  useEffect(() => {
+    const node = badgeRef.current;
+    if (!node || !warnings?.length || !('IntersectionObserver' in window)) return undefined;
+    const observer = new IntersectionObserver(([entry]) => {
+      const sent = emitVisibleWarningReceipts(entry, warnings, visibleSent.current,
+        (warningId, state) => sendWarningDisplayReceipt(summaryId, warningId, state));
+      if (sent) observer.disconnect();
+    }, { threshold: 0.5 });
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [warnings, summaryId]);
+
+  if (!warnings?.length) return null;
+  const toggleExpanded = () => {
+    const opening = !expanded;
+    setExpanded(opening);
+    if (opening) emitExpandedWarningReceipts(warnings, expandedSent.current,
+      (warningId, state) => sendWarningDisplayReceipt(summaryId, warningId, state));
+  };
+  return (
+    <span ref={badgeRef} className="inline-flex flex-col align-middle">
       <button
         type="button"
-        onClick={() => setExpanded((value) => !value)}
+        onClick={toggleExpanded}
         className="ml-2 inline-flex items-center rounded-full bg-yellow-100 px-2 py-0.5 text-xs font-medium text-yellow-800 hover:bg-yellow-200"
         title="Show warning details"
       >
@@ -192,7 +253,7 @@ const QualityWarningIndicator = ({ warnings }) => {
 const warningsForKeyPoint = (warnings, keyPointId) => warnings.filter((warning) => warning.keyPointId === keyPointId);
 const warningsForFlashcard = (warnings, cardId) => warnings.filter((warning) => warning.cardId === cardId);
 
-const SummaryKeyPointList = ({ keyPoints, summaryKeyPoints, warningIndicators }) => {
+const SummaryKeyPointList = ({ keyPoints, summaryKeyPoints, warningIndicators, summaryId }) => {
   const items = summaryKeyPoints?.length
     ? summaryKeyPoints.map((item) => ({ key: item.keyPointId || item.text, id: item.keyPointId, text: item.text }))
     : (keyPoints || []).map((text, index) => ({ key: index, id: null, text }));
@@ -206,7 +267,7 @@ const SummaryKeyPointList = ({ keyPoints, summaryKeyPoints, warningIndicators })
         {items.map((item) => (
           <li key={item.key}>
             <span>{item.text}</span>
-            <QualityWarningIndicator warnings={item.id ? warningsForKeyPoint(warningIndicators, item.id) : []} />
+            <QualityWarningIndicator summaryId={summaryId} warnings={item.id ? warningsForKeyPoint(warningIndicators, item.id) : []} />
           </li>
         ))}
       </ul>
@@ -214,7 +275,7 @@ const SummaryKeyPointList = ({ keyPoints, summaryKeyPoints, warningIndicators })
   );
 };
 
-const FlashcardViewer = ({ flashcards, warningIndicators = [] }) => {
+const FlashcardViewer = ({ flashcards, warningIndicators = [], summaryId }) => {
   const [currentIndex, setCurrentIndex] = useState(0);
   const [isFlipped, setIsFlipped] = useState(false);
 
@@ -259,7 +320,7 @@ const FlashcardViewer = ({ flashcards, warningIndicators = [] }) => {
             Source: {[currentCard.sourceStartTime, currentCard.sourceEndTime].filter(Boolean).join(' - ')}
           </p>
         )}
-        <QualityWarningIndicator warnings={warningsForFlashcard(warningIndicators, currentCard.cardId)} />
+        <QualityWarningIndicator summaryId={summaryId} warnings={warningsForFlashcard(warningIndicators, currentCard.cardId)} />
       </button>
 
       <div className="mt-4 grid grid-cols-2 gap-3">
@@ -282,63 +343,6 @@ const FlashcardViewer = ({ flashcards, warningIndicators = [] }) => {
           <FiChevronRight className="h-4 w-4" />
         </button>
       </div>
-    </div>
-  );
-};
-
-const QualityIssueCard = ({ issue }) => (
-  <div className="bg-white border border-yellow-100 rounded-md p-3 text-sm">
-    <div className="flex flex-wrap items-center gap-2 mb-1">
-      <span className="font-semibold text-gray-900">{formatIssueType(issue.issueType)}</span>
-      <span className="text-xs bg-yellow-100 text-yellow-800 px-2 py-0.5 rounded">{issue.severity || 'Notice'}</span>
-      <span className="text-xs text-gray-500">{issue.startTime} - {issue.endTime}</span>
-    </div>
-    <p className="text-gray-700">{issue.recommendedAction}</p>
-  </div>
-);
-
-const AllClearStatusBanner = () => (
-  <div className="border border-green-200 bg-green-50 text-green-800 rounded-lg p-4 text-sm flex items-start gap-2">
-    <FiCheckCircle className="mt-0.5 shrink-0" />
-    <div>
-      <div className="font-semibold">Recording quality all clear</div>
-      <p className="mt-1 text-green-700">No major quality issues were detected in the measurable audio.</p>
-    </div>
-  </div>
-);
-
-const QualityReportUnavailableBanner = () => (
-  <div className="border border-yellow-200 bg-yellow-50 text-yellow-800 rounded-lg p-4 text-sm">
-    Quality report is not available for this recording.
-  </div>
-);
-
-const QualityReportSection = ({ report }) => {
-  if (!report) {
-    return <QualityReportUnavailableBanner />;
-  }
-
-  const issues = report.issues || [];
-  if (report.status === 'ALL_CLEAR') {
-    return <AllClearStatusBanner />;
-  }
-
-  if (report.status === 'UNAVAILABLE' || issues.length === 0) {
-    return <QualityReportUnavailableBanner />;
-  }
-
-  return (
-    <div className="border border-yellow-200 bg-yellow-50 rounded-lg p-4">
-      <div className="flex items-center gap-2 text-yellow-900 font-semibold mb-3">
-        <FiAlertTriangle />
-        Quality Report
-      </div>
-      <div className="space-y-2">
-        {issues.map((issue, index) => (
-          <QualityIssueCard key={issue.issueId || index} issue={issue} />
-        ))}
-      </div>
-      <p className="text-xs text-yellow-800 mt-3">Warnings describe recording conditions, not verified factual errors.</p>
     </div>
   );
 };
@@ -433,6 +437,7 @@ const Skeleton = ({ className }) => (
 const SummaryDetailScreen = () => {
   const { id } = useParams();
   const navigate = useNavigate();
+  const tutorial = useTutorial();
   const metadataPollIntervalRef = useRef(null);
 
   const [recordingData, setRecordingData] = useState(null);
@@ -440,11 +445,30 @@ const SummaryDetailScreen = () => {
   const [error, setError] = useState(null);
   const [retryError, setRetryError] = useState(null);
   const [retryingProcessing, setRetryingProcessing] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
+  const [cancelError, setCancelError] = useState('');
+
+  const cancelRecording = async () => {
+    if (cancelling) return;
+    setCancelling(true);
+    setCancelError('');
+    try {
+      await cancelProcessing({ kind: 'single-source', id: recordingData.id || recordingData.recordingId });
+      tutorial.advance({ type: 'singleCancelled', recordingId: recordingData.recordingId });
+      navigate('/recordings', { replace: true });
+    } catch (error) {
+      setCancelError(error.message);
+    } finally {
+      setCancelling(false);
+    }
+  };
 
   const [summaryData, setSummaryData] = useState(null);
   const [summaryLoading, setSummaryLoading] = useState(false);
   const [summaryError, setSummaryError] = useState(null);
   const [warningIndicators, setWarningIndicators] = useState([]);
+  const [warningStatus, setWarningStatus] = useState('loading');
+  const [warningRetry, setWarningRetry] = useState(0);
   const [audioObjectUrl, setAudioObjectUrl] = useState(null);
   const [audioLoading, setAudioLoading] = useState(false);
   const [audioError, setAudioError] = useState(null);
@@ -489,6 +513,7 @@ const SummaryDetailScreen = () => {
       const summaryId = summaryData?.summaryId;
       if (!summaryId) {
         setWarningIndicators([]);
+        setWarningStatus('loading');
         return;
       }
 
@@ -500,18 +525,27 @@ const SummaryDetailScreen = () => {
       }
 
       try {
+        setWarningStatus('loading');
         const response = await axios.get(`${API_BASE_URL}api/summaries/${summaryId}/warning-indicators`, {
           headers: { Authorization: `Bearer ${token}` },
         });
         setWarningIndicators(Array.isArray(response.data) ? response.data : []);
+        setWarningStatus('ready');
       } catch (err) {
         console.error('Failed to load warning indicators:', err);
         setWarningIndicators([]);
+        setWarningStatus('error');
       }
     };
 
     fetchWarningIndicators();
-  }, [summaryData?.summaryId, navigate]);
+  }, [summaryData?.summaryId, navigate, warningRetry]);
+
+  useEffect(() => {
+    if (summaryData && recordingData?.recordingId === tutorial.state.recordingId && tutorial.state.step === 1) {
+      tutorial.advance({ type: 'singleReady', recordingId: recordingData.recordingId });
+    }
+  }, [summaryData, recordingData?.recordingId, tutorial]);
 
   // Save Notes to Backend
   const handleSaveNotes = async () => {
@@ -780,7 +814,10 @@ const SummaryDetailScreen = () => {
       }
     }
 
-    const shouldFetchRecommendations = summaryStatus === 200;
+    const metadataStatus = recordingData?.status;
+    const shouldFetchRecommendations = summaryStatus === 200
+      && isTerminalProcessingStatus(metadataStatus)
+      && !isFailureProcessingStatus(metadataStatus);
 
     if (shouldFetchRecommendations) {
       if (cachedRecommendations) {
@@ -827,14 +864,14 @@ const SummaryDetailScreen = () => {
         }
       }
     } else {
-      console.log("Skipping recommendations fetch because summary was not successful or processing.");
-      setRecommendationsError(summaryStatus === 202
+      console.log("Skipping recommendations fetch until recording processing is terminal.");
+      setRecommendationsError(summaryStatus === 202 || isActiveProcessingStatus(metadataStatus)
         ? null
         : "Recommendations not available as processing did not complete successfully.");
-      setRecommendationsLoading(false);
+      setRecommendationsLoading(summaryStatus === 202 || isActiveProcessingStatus(metadataStatus));
       setRecommendationsData([]);
     }
-  }, [navigate]);
+  }, [navigate, recordingData?.status]);
 
   useEffect(() => {
     if (id) {
@@ -860,7 +897,7 @@ const SummaryDetailScreen = () => {
 
   useEffect(() => {
     if (metadataPollIntervalRef.current) {
-      clearInterval(metadataPollIntervalRef.current);
+      clearTimeout(metadataPollIntervalRef.current);
       metadataPollIntervalRef.current = null;
     }
 
@@ -868,13 +905,32 @@ const SummaryDetailScreen = () => {
       return undefined;
     }
 
-    metadataPollIntervalRef.current = setInterval(() => {
-      fetchRecordingMetadataByRecordingId(recordingData.recordingId);
-    }, METADATA_POLL_INTERVAL_MS);
+    let cancelled = false;
+    let nextDelayMs = METADATA_POLL_INTERVAL_MS;
+    const pollingStartedAt = Date.now();
+
+    const poll = async () => {
+      metadataPollIntervalRef.current = null;
+      if (cancelled) return;
+      if (Date.now() - pollingStartedAt >= METADATA_POLL_MAX_DURATION_MS) {
+        setSummaryError((current) => current || 'Processing is continuing in the background. Refresh later for the latest status.');
+        return;
+      }
+
+      const freshRecording = await fetchRecordingMetadataByRecordingId(recordingData.recordingId);
+      if (cancelled || (freshRecording && !isActiveProcessingStatus(freshRecording.status))) return;
+
+      metadataPollIntervalRef.current = setTimeout(poll, nextDelayMs);
+      nextDelayMs = Math.min(Math.ceil(nextDelayMs * 1.5), METADATA_POLL_MAX_INTERVAL_MS);
+    };
+
+    metadataPollIntervalRef.current = setTimeout(poll, nextDelayMs);
+    nextDelayMs = Math.min(Math.ceil(nextDelayMs * 1.5), METADATA_POLL_MAX_INTERVAL_MS);
 
     return () => {
+      cancelled = true;
       if (metadataPollIntervalRef.current) {
-        clearInterval(metadataPollIntervalRef.current);
+        clearTimeout(metadataPollIntervalRef.current);
         metadataPollIntervalRef.current = null;
       }
     };
@@ -1071,6 +1127,15 @@ const SummaryDetailScreen = () => {
 
   const audioDownloadUrl = audioObjectUrl || recordingData.storageUrl || recordingData.audioUrl;
   const audioSrcToPlay = audioObjectUrl;
+  const guidedRecording = tutorial.state.recordingId === recordingData.recordingId;
+  const reportReady = Boolean(summaryData);
+  const playAt = (time) => {
+    const player = document.getElementById('tutorial-recording-player');
+    if (!player) return;
+    player.currentTime = timeToSeconds(time);
+    player.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    player.play().catch(() => {});
+  };
 
   return (
     <div className="min-h-screen flex flex-col bg-[#F0F4F8]">
@@ -1080,6 +1145,14 @@ const SummaryDetailScreen = () => {
 
       <main className="flex-grow py-8">
         <div className="container mx-auto px-4 sm:px-6 lg:px-8">
+          <TutorialPanel detail={guidedRecording ? tutorial.state.step === 1 ? 'Your recording is processing. The quality report will be ready with the generated output.' : tutorial.state.step === 2 ? 'View every quality segment and play its timestamp when audio is available. Read the all-clear result if shown.' : 'Read the full output and expand every warning. Review its label, description, and any related audio interval.' : 'Open your submitted tutorial recording to continue.'} action={guidedRecording && tutorial.state.step === 2 && reportReady ? () => tutorial.advance({ type: 'qualityReviewed', recordingId: recordingData.recordingId }) : guidedRecording && tutorial.state.step === 3 && summaryData && warningStatus === 'ready' ? () => tutorial.advance({ type: 'outputReviewed', recordingId: recordingData.recordingId }) : null} actionLabel={tutorial.state.step === 2 ? 'Reviewed quality report' : tutorial.state.step === 3 ? 'Reviewed single-source output' : null}>
+            {guidedRecording && tutorial.state.step === 2 && reportReady && <button type="button" className="mt-3 mr-3 underline" onClick={() => document.getElementById('tutorial-quality-report')?.scrollIntoView({ behavior: 'smooth' })}>Open quality report</button>}
+            {guidedRecording && tutorial.state.step === 3 && summaryData && <button type="button" className="mt-3 mr-3 underline" onClick={() => document.getElementById('tutorial-generated-output')?.scrollIntoView({ behavior: 'smooth' })}>Open generated output</button>}
+            {guidedRecording && tutorial.state.step === 3 && warningStatus === 'error' && <button type="button" className="mt-3 underline" onClick={() => setWarningRetry((count) => count + 1)}>Retry loading warnings</button>}
+            {guidedRecording && tutorial.state.step === 3 && warningStatus === 'ready' && warningIndicators.length === 0 && <p className="mt-2 text-sm">No warning indicators were returned for this output.</p>}
+            {guidedRecording && tutorial.state.step === 2 && !reportReady && summaryError && <button type="button" className="mt-3 underline" onClick={() => fetchDetails(recordingData.recordingId)}>Retry loading output</button>}
+            {guidedRecording && tutorial.state.step === 4 && <Link className="mt-3 inline-block rounded bg-teal-700 px-4 py-2 text-white" to="/upload/multi-source">Continue to three-source upload</Link>}
+          </TutorialPanel>
 
           <div className="bg-gradient-to-r from-[#1A365D] to-[#2D8A8A] text-white rounded-lg shadow-lg p-6 md:p-8 mb-8">
             <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
@@ -1105,10 +1178,12 @@ const SummaryDetailScreen = () => {
               </div>
 
               <div className="flex space-x-3 mt-4 md:mt-0 flex-shrink-0">
+                {(isActiveProcessingStatus(recordingData.status) || canRetryProcessingStatus(recordingData.status?.toUpperCase())) && <button type="button" disabled={cancelling || retryingProcessing} onClick={cancelRecording} className="rounded-md bg-white px-4 py-2 text-sm font-medium text-red-700 disabled:opacity-50">{cancelling ? 'Cancelling and deleting…' : 'Cancel processing and delete'}</button>}
+                {cancelError && <p role="alert" className="text-sm text-white">{cancelError}</p>}
                 {canRetryProcessing(recordingData) && (
                   <button
                     onClick={handleRetryProcessing}
-                    disabled={retryingProcessing}
+                    disabled={retryingProcessing || cancelling}
                     className="inline-flex items-center bg-white text-teal-700 font-medium py-2 px-4 rounded-md text-sm transition-all duration-200 ease-in-out shadow hover:shadow-md hover:bg-gray-50 transform hover:-translate-y-0.5 disabled:opacity-60 disabled:cursor-wait"
                     title="Retry processing"
                   >
@@ -1163,6 +1238,7 @@ const SummaryDetailScreen = () => {
                 <div className="bg-gray-50 p-5 rounded-lg border border-gray-100 shadow-inner">
                   {audioSrcToPlay ? (
                     <audio
+                      id="tutorial-recording-player"
                       controls
                       src={audioSrcToPlay}
                       className="w-full h-14 rounded-md focus:outline-none focus:ring-2 focus:ring-teal-500"
@@ -1283,6 +1359,7 @@ const SummaryDetailScreen = () => {
           <div className="mb-6 border-b border-gray-300">
             <nav className="-mb-px flex space-x-8" aria-label="Tabs">
               <button
+                data-tutorial="summary-tab"
                 onClick={() => setActiveTab('summary')}
                 className={`whitespace-nowrap pb-4 px-1 border-b-2 font-medium text-sm transition-colors duration-150 ease-in-out ${activeTab === 'summary'
                   ? 'border-teal-500 text-teal-600'
@@ -1328,7 +1405,7 @@ const SummaryDetailScreen = () => {
                   </div>
                 )}
                 {!summaryLoading && !summaryError && summaryData && (
-                  <div className="grid grid-cols-1 md:grid-cols-3 gap-8">
+                  <div id="tutorial-generated-output" className="grid grid-cols-1 md:grid-cols-3 gap-8">
                     <div className="md:col-span-2 space-y-6 max-h-[600px] overflow-y-auto pr-2">
                       {(() => {
                         const outputType = summaryData.outputType || recordingData?.outputType;
@@ -1339,8 +1416,9 @@ const SummaryDetailScreen = () => {
                         return (
                           <>
                       <OutputTypeBadge outputType={outputType} status={recordingData?.status} />
-                      <QualityReportSection report={summaryData.qualityReport || recordingData?.qualityReport} />
-                      {shouldShowFlashcards && <FlashcardViewer flashcards={summaryData.flashcards} warningIndicators={warningIndicators} />}
+                      <StudySessionCode value={recordingData?.studySessionId} />
+                      <div id="tutorial-quality-report"><QualityReportSection report={summaryData.qualityReport || recordingData?.qualityReport} onPlay={audioSrcToPlay ? playAt : null} /></div>
+                      {shouldShowFlashcards && <FlashcardViewer summaryId={summaryData.summaryId} flashcards={summaryData.flashcards} warningIndicators={warningIndicators} />}
                       {shouldShowSummaryText && <SummaryContentViewer content={summaryData.formattedSummaryText} />}
                       {!shouldShowFlashcards && !summaryData.formattedSummaryText && <SummaryContentViewer />}
                           </>
@@ -1353,6 +1431,7 @@ const SummaryDetailScreen = () => {
                         keyPoints={summaryData.keyPoints}
                         summaryKeyPoints={summaryData.summaryKeyPoints}
                         warningIndicators={warningIndicators}
+                        summaryId={summaryData.summaryId}
                       />
 
                       {summaryData.glossary && summaryData.glossary.length > 0 && (

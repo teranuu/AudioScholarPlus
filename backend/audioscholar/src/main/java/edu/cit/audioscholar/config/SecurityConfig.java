@@ -12,6 +12,7 @@ import javax.crypto.SecretKey;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.annotation.Order;
@@ -64,6 +65,9 @@ public class SecurityConfig {
 	@Autowired
 	private TokenRevocationService tokenRevocationService;
 
+	@Value("${app.cors.allowed-origins}")
+	private String allowedOrigins;
+
 	@Bean
 	JwtDecoder jwtDecoder() {
 		SecretKey secretKey = tokenProvider.getJwtSecretKey();
@@ -83,33 +87,25 @@ public class SecurityConfig {
 	JwtAuthenticationConverter jwtAuthenticationConverter() {
 		JwtAuthenticationConverter jwtAuthenticationConverter = new JwtAuthenticationConverter();
 		jwtAuthenticationConverter.setJwtGrantedAuthoritiesConverter(jwt -> {
-			String subject = jwt.getSubject();
-			log.debug("Processing JWT for subject: {}", subject);
-
 			// Try retrieving as a List (standard for JSON arrays in JWT)
 			List<String> rolesList = jwt.getClaimAsStringList("roles");
 			if (rolesList != null && !rolesList.isEmpty()) {
-				log.debug("JWT roles claim parsed as List for user {}: {} (count: {})", subject, rolesList,
-						rolesList.size());
 				Collection<GrantedAuthority> authorities = rolesList.stream()
 						.map(role -> (GrantedAuthority) new SimpleGrantedAuthority(role)).collect(Collectors.toList());
-				log.info("Extracted {} authorities from JWT (List format) for user {}: {}", authorities.size(), subject,
-						authorities.stream().map(GrantedAuthority::getAuthority).collect(Collectors.toList()));
+				log.debug("Extracted {} authorities from JWT list claim", authorities.size());
 				return authorities;
 			}
 
 			// Fallback: Try retrieving as a comma-separated String (legacy token support)
 			String roles = jwt.getClaimAsString("roles");
 			if (roles == null || roles.isEmpty()) {
-				log.warn("No roles found in JWT for user {}. Token may need refresh.", subject);
+				log.debug("No roles found in JWT; token may need refresh");
 				return Collections.emptyList();
 			}
-			log.debug("JWT roles claim parsed as String (legacy format) for user {}: '{}'", subject, roles);
 			Collection<GrantedAuthority> authorities = Arrays.stream(roles.split(",")).map(String::trim)
 					.filter(role -> !role.isEmpty()).map(role -> (GrantedAuthority) new SimpleGrantedAuthority(role))
 					.collect(Collectors.toList());
-			log.info("Extracted {} authorities from JWT (String format) for user {}: {}", authorities.size(), subject,
-					authorities.stream().map(GrantedAuthority::getAuthority).collect(Collectors.toList()));
+			log.debug("Extracted {} authorities from legacy JWT string claim", authorities.size());
 			return authorities;
 		});
 		return jwtAuthenticationConverter;
@@ -155,16 +151,11 @@ public class SecurityConfig {
 	@Bean
 	CorsConfigurationSource corsConfigurationSource() {
 		CorsConfiguration configuration = new CorsConfiguration();
-		configuration.setAllowedOrigins(List.of("http://localhost:8100", "https://localhost:8100",
-				"capacitor://localhost", "http://localhost", "https://localhost", "http://localhost:5173",
-				"https://localhost:5173", "http://localhost:5174", "https://localhost:5174", "http://localhost:8080",
-				"https://localhost:8080", "https://it342-g3-audioscholar.onrender.com",
-				"https://it342-g3-audioscholar-onrender-com.onrender.com", "https://audioscholar.vercel.app"));
-		configuration.setAllowedMethods(Arrays.asList("GET", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"));
-		configuration.setAllowedHeaders(Arrays.asList("Authorization", "Cache-Control", "Content-Type",
-				"X-Requested-With", "Accept", "X-CSRF-TOKEN"));
+		configuration.setAllowedOrigins(parseAllowedOrigins());
+		configuration.setAllowedMethods(CorsPolicy.ALLOWED_METHODS);
+		configuration.setAllowedHeaders(CorsPolicy.ALLOWED_HEADERS);
 		configuration.setAllowCredentials(true);
-		configuration.setExposedHeaders(List.of("Authorization"));
+		configuration.setExposedHeaders(CorsPolicy.EXPOSED_HEADERS);
 		configuration.setMaxAge(3600L);
 
 		UrlBasedCorsConfigurationSource source = new UrlBasedCorsConfigurationSource();
@@ -172,14 +163,19 @@ public class SecurityConfig {
 		return source;
 	}
 
+	private List<String> parseAllowedOrigins() {
+		return Arrays.stream(allowedOrigins.split(",")).map(String::trim).filter(origin -> !origin.isEmpty())
+				.collect(Collectors.toList());
+	}
+
 	@Bean
 	@Order(1)
 	SecurityFilterChain statefulFilterChain(HttpSecurity http) throws Exception {
-		http.securityMatcher("/", "/images/**", "/css/**", "/favicon.ico", "/login/**", "/oauth2/**", "/error",
-				"/api/auth/token")
+		http.securityMatcher("/", "/status", "/images/**", "/css/**", "/favicon.ico", "/actuator/health", "/login/**",
+				"/oauth2/**", "/error", "/api/auth/token")
 				.authorizeHttpRequests(authz -> authz
-						.requestMatchers("/", "/images/**", "/css/**", "/favicon.ico", "/login/**", "/oauth2/**",
-								"/error")
+						.requestMatchers("/", "/status", "/images/**", "/css/**", "/favicon.ico", "/actuator/health",
+								"/login/**", "/oauth2/**", "/error")
 						.permitAll().requestMatchers("/api/auth/token").authenticated().anyRequest().denyAll())
 				.oauth2Login(oauth2 -> oauth2.successHandler(oAuth2LoginSuccessHandler))
 				.cors(cors -> cors.configurationSource(corsConfigurationSource()))

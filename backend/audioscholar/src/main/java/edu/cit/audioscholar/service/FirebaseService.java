@@ -21,7 +21,6 @@ import org.springframework.cache.CacheManager;
 import org.springframework.cache.annotation.CacheEvict;
 import org.springframework.cache.annotation.Cacheable;
 import org.springframework.context.annotation.Lazy;
-import org.springframework.core.io.Resource;
 import org.springframework.lang.Nullable;
 import org.springframework.stereotype.Service;
 import org.springframework.util.StringUtils;
@@ -46,7 +45,6 @@ import com.google.cloud.firestore.SetOptions;
 import com.google.cloud.firestore.WriteBatch;
 import com.google.cloud.firestore.WriteResult;
 import com.google.firebase.FirebaseApp;
-import com.google.firebase.FirebaseOptions;
 import com.google.firebase.auth.FirebaseAuth;
 import com.google.firebase.auth.FirebaseAuthException;
 import com.google.firebase.auth.FirebaseToken;
@@ -90,9 +88,6 @@ public class FirebaseService {
 	@Value("${google.oauth.android.client.id}")
 	private String androidClientId;
 
-	@Value("classpath:firebase-service-account.json")
-	private Resource serviceAccountResource;
-
 	private final CacheManager cacheManager;
 	private static final String CACHE_METADATA_BY_USER = "audioMetadataByUser";
 	private static final String CACHE_METADATA_BY_ID = "audioMetadataById";
@@ -109,24 +104,10 @@ public class FirebaseService {
 
 	@PostConstruct
 	private void initializeFirebase() {
-		try {
-			if (FirebaseApp.getApps().isEmpty()) {
-				FirebaseOptions options = FirebaseOptions.builder().setCredentials(
-						com.google.auth.oauth2.GoogleCredentials.fromStream(serviceAccountResource.getInputStream()))
-						.build();
-				FirebaseApp.initializeApp(options);
-				log.info("Firebase Admin SDK initialized successfully.");
-			} else {
-				log.info("Firebase Admin SDK already initialized.");
-			}
-			this.firestore = FirestoreClient.getFirestore(this.firebaseApp);
-			this.firebaseAuth = FirebaseAuth.getInstance(this.firebaseApp);
-			this.firebaseMessaging = FirebaseMessaging.getInstance(this.firebaseApp);
-
-		} catch (IOException e) {
-			log.error("Failed to initialize Firebase Admin SDK", e);
-			throw new IllegalStateException("Failed to initialize Firebase Admin SDK", e);
-		}
+		this.firestore = FirestoreClient.getFirestore(this.firebaseApp);
+		this.firebaseAuth = FirebaseAuth.getInstance(this.firebaseApp);
+		this.firebaseMessaging = FirebaseMessaging.getInstance(this.firebaseApp);
+		log.info("Firebase Admin SDK services initialized.");
 	}
 
 	FirebaseAuth getFirebaseAuth() {
@@ -294,8 +275,99 @@ public class FirebaseService {
 		}
 	}
 
+	private boolean guardedCollection(String collection) {
+		return collection.equals(audioMetadataCollectionName)
+				|| java.util.Set
+						.of("recordings", "multiSourceJobs", "sourceFiles", "sourceTranscripts", "transcriptSegments",
+								"summaries", "summaryKeyPoints", "mergedSummaries", "qualityReports")
+						.contains(collection);
+	}
+
+	public boolean isProcessingCancelled(String id) {
+		return getData("processingCancellations", id) != null;
+	}
+
+	public void markProcessingCancelled(String collection, String id, String userId, boolean allowMissing,
+			boolean allowComplete) {
+		try {
+			getFirestore().runTransaction(tx -> {
+				DocumentSnapshot current = tx.get(getFirestore().collection(collection).document(id)).get();
+				DocumentSnapshot cancelled = tx.get(getFirestore().collection("processingCancellations").document(id))
+						.get();
+				if (cancelled.exists() && !userId.equals(cancelled.getString("userId")))
+					throw new SecurityException("You do not own this process.");
+				if (!current.exists() && !allowMissing && !cancelled.exists())
+					throw new IllegalArgumentException("Process not found.");
+				if (current.exists() && !userId.equals(current.getString("userId")))
+					throw new SecurityException("You do not own this process.");
+				if (current.exists() && !allowComplete && ("COMPLETE".equalsIgnoreCase(current.getString("status"))
+						|| "COMPLETED_WITH_WARNINGS".equalsIgnoreCase(current.getString("status"))))
+					throw new IllegalStateException(
+							"Processing already completed. Use the existing delete option instead.");
+				tx.set(getFirestore().collection("processingCancellations").document(id),
+						Map.of("userId", userId, "cancelledAt", Timestamp.now()));
+				return null;
+			}).get();
+		} catch (ExecutionException e) {
+			if (e.getCause() instanceof RuntimeException runtime)
+				throw runtime;
+			throw new FirestoreInteractionException("Could not cancel processing", e);
+		} catch (InterruptedException e) {
+			Thread.currentThread().interrupt();
+			throw new FirestoreInteractionException("Cancellation interrupted", e);
+		}
+	}
+
+	private java.util.Set<String> cancellationIds(String document, Object value) {
+		java.util.Set<String> ids = new java.util.HashSet<>();
+		ids.add(document);
+		Map<?, ?> data = value instanceof edu.cit.audioscholar.model.Summary summary
+				? summary.toMap()
+				: value instanceof Map<?, ?> map ? map : Map.of();
+		for (String key : List.of("recordingId", "jobId", "sourceFileId", "summaryId"))
+			if (data.get(key) instanceof String id && !id.isBlank())
+				ids.add(id);
+		return ids;
+	}
+
+	private void checkCancellation(com.google.cloud.firestore.Transaction tx, java.util.Set<String> ids)
+			throws Exception {
+		if (ids.isEmpty())
+			return;
+		DocumentReference[] refs = ids.stream()
+				.map(id -> getFirestore().collection("processingCancellations").document(id))
+				.toArray(DocumentReference[]::new);
+		for (DocumentSnapshot snapshot : tx.getAll(refs).get())
+			if (snapshot.exists())
+				throw new java.util.concurrent.CancellationException("Processing was cancelled.");
+	}
+
+	private String writeGuarded(String collection, String document, Object value, boolean merge, boolean updateOnly) {
+		try {
+			getFirestore().runTransaction(tx -> {
+				checkCancellation(tx, cancellationIds(document, value));
+				DocumentReference ref = getFirestore().collection(collection).document(document);
+				if (updateOnly && !tx.get(ref).get().exists())
+					throw new java.util.concurrent.CancellationException("Process no longer exists.");
+				if (merge)
+					tx.set(ref, value, SetOptions.merge());
+				else
+					tx.set(ref, value);
+				return null;
+			}).get();
+			invalidateAudioMetadataCaches(collection, document);
+			return Timestamp.now().toString();
+		} catch (Exception e) {
+			if (e instanceof InterruptedException)
+				Thread.currentThread().interrupt();
+			throw new FirestoreInteractionException("Could not save processing data", e);
+		}
+	}
+
 	@SuppressWarnings("null")
 	public String saveData(String collection, String document, Object dataPojo) {
+		if (dataPojo != null && guardedCollection(collection))
+			return writeGuarded(collection, document, dataPojo, false, false);
 		if (dataPojo == null) {
 			log.error("Attempted to save null data object to {}/{}", collection, document);
 			throw new IllegalArgumentException("Data object to save cannot be null.");
@@ -306,6 +378,7 @@ public class FirebaseService {
 			String updateTime = future.get().getUpdateTime().toString();
 			log.info("Data of type {} saved to {}/{} at {}", dataPojo.getClass().getSimpleName(), collection, document,
 					updateTime);
+			invalidateAudioMetadataCaches(collection, document);
 			return updateTime;
 		} catch (ExecutionException | InterruptedException e) {
 			Thread.currentThread().interrupt();
@@ -316,6 +389,39 @@ public class FirebaseService {
 			log.error("Unexpected error saving data object of type {} to {}/{}", dataPojo.getClass().getSimpleName(),
 					collection, document, e);
 			throw new FirestoreInteractionException("Unexpected error saving data to Firestore", e);
+		}
+	}
+
+	public void saveDataBatch(String collection, Map<String, ?> documentsById) {
+		if (documentsById == null || documentsById.isEmpty()) {
+			return;
+		}
+		try {
+			Firestore firestore = getFirestore();
+			if (guardedCollection(collection)) {
+				firestore.runTransaction(tx -> {
+					java.util.Set<String> ids = new java.util.HashSet<>();
+					for (Map.Entry<String, ?> entry : documentsById.entrySet())
+						ids.addAll(cancellationIds(entry.getKey(), entry.getValue()));
+					checkCancellation(tx, ids);
+					for (Map.Entry<String, ?> entry : documentsById.entrySet())
+						tx.set(firestore.collection(collection).document(entry.getKey()), entry.getValue());
+					return null;
+				}).get();
+				return;
+			}
+			WriteBatch batch = firestore.batch();
+			for (Map.Entry<String, ?> entry : documentsById.entrySet()) {
+				if (StringUtils.hasText(entry.getKey()) && entry.getValue() != null) {
+					batch.set(firestore.collection(collection).document(entry.getKey()), entry.getValue());
+				}
+			}
+			batch.commit().get();
+			log.info("Batch saved {} documents to {}", documentsById.size(), collection);
+			invalidateAudioMetadataCaches(collection, null);
+		} catch (ExecutionException | InterruptedException e) {
+			Thread.currentThread().interrupt();
+			throw new FirestoreInteractionException("Error batch saving data to Firestore", e);
 		}
 	}
 
@@ -341,6 +447,8 @@ public class FirebaseService {
 
 	@SuppressWarnings("null")
 	public String updateData(String collection, String document, Object dataPojo) {
+		if (dataPojo != null && guardedCollection(collection))
+			return writeGuarded(collection, document, dataPojo, true, false);
 		if (dataPojo == null) {
 			log.error("Attempted to update with null data object for {}/{}", collection, document);
 			throw new IllegalArgumentException("Data object for update cannot be null.");
@@ -352,6 +460,7 @@ public class FirebaseService {
 			String updateTime = future.get().getUpdateTime().toString();
 			log.info("Data of type {} updated (merged) for {}/{} at {}", dataPojo.getClass().getSimpleName(),
 					collection, document, updateTime);
+			invalidateAudioMetadataCaches(collection, document);
 			return updateTime;
 		} catch (ExecutionException | InterruptedException e) {
 			Thread.currentThread().interrupt();
@@ -367,6 +476,8 @@ public class FirebaseService {
 
 	@SuppressWarnings("null")
 	public String updateDataWithMap(String collection, String document, Map<String, Object> data) {
+		if (data != null && !data.isEmpty() && guardedCollection(collection))
+			return writeGuarded(collection, document, data, true, true);
 		if (data == null || data.isEmpty()) {
 			log.warn("Attempted to update data with null or empty map for {}/{}", collection, document);
 			return "No update performed (empty map)";
@@ -376,6 +487,7 @@ public class FirebaseService {
 			ApiFuture<WriteResult> future = firestore.collection(collection).document(document).update(data);
 			String updateTime = future.get().getUpdateTime().toString();
 			log.info("Data updated via Map for {}/{} at {}", collection, document, updateTime);
+			invalidateAudioMetadataCaches(collection, document);
 			return updateTime;
 		} catch (InterruptedException e) {
 			Thread.currentThread().interrupt();
@@ -392,6 +504,233 @@ public class FirebaseService {
 		}
 	}
 
+	/**
+	 * Creates immutable evidence; retrying an existing deterministic document is
+	 * successful.
+	 */
+	public void createEvidence(String collection, String document, Map<String, Object> data) {
+		try {
+			getFirestore().collection(collection).document(document).create(data).get();
+		} catch (ExecutionException e) {
+			Throwable cause = e.getCause();
+			if (cause != null && io.grpc.Status.fromThrowable(cause).getCode() == io.grpc.Status.Code.ALREADY_EXISTS)
+				return;
+			throw new FirestoreInteractionException("Could not create validation evidence", e);
+		} catch (InterruptedException e) {
+			Thread.currentThread().interrupt();
+			throw new FirestoreInteractionException("Interrupted creating validation evidence", e);
+		}
+	}
+
+	/**
+	 * Creates immutable evidence in bounded chunks. Existing IDs must have
+	 * identical content.
+	 */
+	public void createEvidenceBatch(String collection, Map<String, Map<String, Object>> documents) {
+		if (documents == null || documents.isEmpty())
+			return;
+		try {
+			Firestore firestore = getFirestore();
+			List<Map.Entry<String, Map<String, Object>>> pending = new java.util.ArrayList<>();
+			List<Map.Entry<String, Map<String, Object>>> entries = new java.util.ArrayList<>(documents.entrySet());
+			for (int offset = 0; offset < entries.size(); offset += 400) {
+				List<Map.Entry<String, Map<String, Object>>> part = entries.subList(offset,
+						Math.min(offset + 400, entries.size()));
+				DocumentReference[] refs = part.stream()
+						.map(entry -> firestore.collection(collection).document(entry.getKey()))
+						.toArray(DocumentReference[]::new);
+				List<DocumentSnapshot> snapshots = firestore.getAll(refs).get();
+				for (int i = 0; i < part.size(); i++) {
+					var entry = part.get(i);
+					DocumentSnapshot existing = snapshots.get(i);
+					if (existing.exists()) {
+						if (!java.util.Objects.equals(existing.getData(), entry.getValue()))
+							throw new FirestoreInteractionException(
+									"Conflicting immutable evidence: " + collection + "/" + entry.getKey());
+					} else
+						pending.add(entry);
+				}
+			}
+			for (int start = 0; start < pending.size(); start += 400) {
+				WriteBatch batch = firestore.batch();
+				int bytes = 0;
+				int end = start;
+				while (end < pending.size() && end - start < 400) {
+					var entry = pending.get(end);
+					int size = entry.getValue().toString().getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+					if (size > 800_000)
+						throw new FirestoreInteractionException("Evidence document too large");
+					if (end > start && bytes + size > 8_000_000)
+						break;
+					bytes += size;
+					batch.create(firestore.collection(collection).document(entry.getKey()), entry.getValue());
+					end++;
+				}
+				try {
+					batch.commit().get();
+				} catch (ExecutionException conflict) {
+					if (io.grpc.Status.fromThrowable(conflict.getCause())
+							.getCode() != io.grpc.Status.Code.ALREADY_EXISTS)
+						throw conflict;
+					List<Map.Entry<String, Map<String, Object>>> attempted = pending.subList(start, end);
+					DocumentReference[] refs = attempted.stream()
+							.map(entry -> firestore.collection(collection).document(entry.getKey()))
+							.toArray(DocumentReference[]::new);
+					List<DocumentSnapshot> existing = firestore.getAll(refs).get();
+					for (int i = 0; i < attempted.size(); i++)
+						if (!existing.get(i).exists()
+								|| !java.util.Objects.equals(existing.get(i).getData(), attempted.get(i).getValue()))
+							throw new FirestoreInteractionException("Conflicting immutable evidence after batch retry");
+				}
+				start = end - 1;
+			}
+		} catch (InterruptedException e) {
+			Thread.currentThread().interrupt();
+			throw new FirestoreInteractionException("Interrupted creating evidence batch", e);
+		} catch (ExecutionException e) {
+			throw new FirestoreInteractionException("Could not create evidence batch", e);
+		}
+	}
+
+	/** Atomically chooses and stores exactly one terminal event for an attempt. */
+	public boolean createAttemptTerminalEvidence(String metadataCollection, String metadataId, String attemptId,
+			String terminalType, String evidenceCollection, String eventId, Map<String, Object> event) {
+		try {
+			DocumentReference metadataRef = getFirestore().collection(metadataCollection).document(metadataId);
+			DocumentReference eventRef = getFirestore().collection(evidenceCollection).document(eventId);
+			return getFirestore().runTransaction(transaction -> {
+				DocumentSnapshot metadata = transaction.get(metadataRef).get();
+				DocumentSnapshot existingEvent = transaction.get(eventRef).get();
+				if (!metadata.exists())
+					return false;
+				if (attemptId.equals(metadata.getString("terminalAttemptId")))
+					return true;
+				if (!existingEvent.exists())
+					transaction.create(eventRef, event);
+				transaction.set(metadataRef, Map.of("terminalAttemptId", attemptId, "terminalEventType", terminalType),
+						SetOptions.merge());
+				return true;
+			}).get();
+		} catch (InterruptedException e) {
+			Thread.currentThread().interrupt();
+			throw new FirestoreInteractionException("Interrupted storing attempt terminal evidence", e);
+		} catch (ExecutionException e) {
+			throw new FirestoreInteractionException("Could not store attempt terminal evidence", e);
+		}
+	}
+
+	public boolean claimQueuedJob(String collection, String document) {
+		try {
+			DocumentReference ref = getFirestore().collection(collection).document(document);
+			return getFirestore().runTransaction(transaction -> {
+				DocumentSnapshot snapshot = transaction.get(ref).get();
+				if (transaction.get(getFirestore().collection("processingCancellations").document(document)).get()
+						.exists())
+					return false;
+				if (!snapshot.exists() || !"PROCESSING_QUEUED".equals(snapshot.getString("status")))
+					return false;
+				transaction.update(ref, Map.of("status", "PROCESSING", "processingStartedAt", Timestamp.now(),
+						"updatedAt", Timestamp.now()));
+				return true;
+			}).get();
+		} catch (Exception e) {
+			throw new FirestoreInteractionException("Could not claim queued job", e);
+		}
+	}
+
+	public boolean saveJobIfNonterminal(String collection, String document, Map<String, Object> data) {
+		try {
+			DocumentReference ref = getFirestore().collection(collection).document(document);
+			return getFirestore().runTransaction(transaction -> {
+				DocumentSnapshot snapshot = transaction.get(ref).get();
+				if (transaction.get(getFirestore().collection("processingCancellations").document(document)).get()
+						.exists())
+					return false;
+				if (!snapshot.exists() || isTerminalStatus(snapshot.getString("status")))
+					return false;
+				transaction.set(ref, data, SetOptions.merge());
+				return true;
+			}).get();
+		} catch (Exception e) {
+			throw new FirestoreInteractionException("Could not save nonterminal multi-source job", e);
+		}
+	}
+
+	public boolean transitionJobToTerminal(String collection, String document, Map<String, Object> terminalData,
+			String eventType, String occurrenceKey, List<Integer> objectives, Map<String, Object> payload) {
+		try {
+			DocumentReference ref = getFirestore().collection(collection).document(document);
+			return getFirestore().runTransaction(transaction -> {
+				DocumentSnapshot snapshot = transaction.get(ref).get();
+				if (transaction.get(getFirestore().collection("processingCancellations").document(document)).get()
+						.exists())
+					return false;
+				if (!snapshot.exists() || isTerminalStatus(snapshot.getString("status")))
+					return false;
+				Map<String, Object> update = new HashMap<>(terminalData);
+				update.put("terminalEventPending", true);
+				update.put("terminalEventType", eventType);
+				update.put("terminalEventOccurrenceKey", occurrenceKey);
+				update.put("terminalEventObjectives", objectives);
+				update.put("terminalEventPayload", payload);
+				transaction.set(ref, update, SetOptions.merge());
+				return true;
+			}).get();
+		} catch (Exception e) {
+			throw new FirestoreInteractionException("Could not transition multi-source job to terminal state", e);
+		}
+	}
+
+	private boolean isTerminalStatus(String status) {
+		return "COMPLETE".equals(status) || "INCOMPLETE".equals(status) || "FAILED".equals(status);
+	}
+
+	public boolean failJobIfNonterminalAndStale(String collection, String document, Date cutoff) {
+		try {
+			DocumentReference ref = getFirestore().collection(collection).document(document);
+			return getFirestore().runTransaction(transaction -> {
+				DocumentSnapshot snapshot = transaction.get(ref).get();
+				if (!snapshot.exists())
+					return false;
+				String status = snapshot.getString("status");
+				if (isTerminalStatus(status))
+					return false;
+				Timestamp quotaRetryAt = snapshot.getTimestamp("quotaRetryAt");
+				if ("PROCESSING_QUEUED".equals(status) && quotaRetryAt != null
+						&& quotaRetryAt.compareTo(Timestamp.now()) > 0)
+					return false;
+				Timestamp updatedAt = snapshot.getTimestamp("updatedAt");
+				if (updatedAt == null || !updatedAt.toDate().before(cutoff))
+					return false;
+				Timestamp now = Timestamp.now();
+				Map<String, Object> payload = Map.of("jobId", document, "outcome", "FAILED", "failureStage",
+						"RECONCILIATION", "failureCode", "PROCESSING_TIMEOUT");
+				Map<String, Object> updates = new HashMap<>();
+				updates.put("status", "FAILED");
+				updates.put("failureStage", "RECONCILIATION");
+				updates.put("failureCode", "PROCESSING_TIMEOUT");
+				updates.put("failureDetail", "Job exceeded the configured processing timeout.");
+				updates.put("failureReason", "Job exceeded the configured processing timeout.");
+				updates.put("failedAt", now);
+				updates.put("updatedAt", now);
+				updates.put("finalAttemptCount",
+						snapshot.getLong("processingAttempts") == null ? 0 : snapshot.getLong("processingAttempts"));
+				updates.put("terminalEventPending", true);
+				updates.put("terminalEventType", "JOB_FAILED");
+				updates.put("terminalEventOccurrenceKey", "initial");
+				updates.put("terminalEventObjectives", List.of(9, 12));
+				updates.put("terminalEventPayload", payload);
+				transaction.update(ref, updates);
+				return true;
+			}).get();
+		} catch (InterruptedException e) {
+			Thread.currentThread().interrupt();
+			throw new FirestoreInteractionException("Could not reconcile stale multi-source job", e);
+		} catch (ExecutionException e) {
+			throw new FirestoreInteractionException("Could not reconcile stale multi-source job", e);
+		}
+	}
+
 	@SuppressWarnings("null")
 	public String deleteData(String collection, String document) {
 		try {
@@ -399,6 +738,7 @@ public class FirebaseService {
 			ApiFuture<WriteResult> future = firestore.collection(collection).document(document).delete();
 			String updateTime = future.get().getUpdateTime().toString();
 			log.info("Data deleted from {}/{} at {}", collection, document, updateTime);
+			invalidateAudioMetadataCaches(collection, document);
 			return updateTime;
 		} catch (ExecutionException | InterruptedException e) {
 			Thread.currentThread().interrupt();
@@ -428,6 +768,156 @@ public class FirebaseService {
 			Thread.currentThread().interrupt();
 			log.error("Error querying collection '{}' where '{}' == '{}'", collection, field, value, e);
 			throw new FirestoreInteractionException("Error querying collection in Firestore", e);
+		}
+	}
+
+	public List<Map<String, Object>> queryCollectionWhereIn(String collection, String field, List<?> values) {
+		if (values == null || values.isEmpty()) {
+			return List.of();
+		}
+		try {
+			List<Map<String, Object>> results = new ArrayList<>();
+			for (QueryDocumentSnapshot document : getFirestore().collection(collection).whereIn(field, values).get()
+					.get().getDocuments()) {
+				Map<String, Object> data = document.getData();
+				data.putIfAbsent("id", document.getId());
+				results.add(data);
+			}
+			return results;
+		} catch (ExecutionException | InterruptedException e) {
+			Thread.currentThread().interrupt();
+			throw new FirestoreInteractionException("Error querying collection with whereIn", e);
+		}
+	}
+
+	public List<Map<String, Object>> queryCollectionWhereInBefore(String collection, String statusField,
+			List<String> statuses, String dateField, Date cutoff, int limit) {
+		if (statuses == null || statuses.isEmpty() || cutoff == null) {
+			return Collections.emptyList();
+		}
+		int boundedLimit = Math.max(1, Math.min(limit, 50));
+		try {
+			QuerySnapshot snapshot = getFirestore().collection(collection).whereIn(statusField, statuses)
+					.whereLessThanOrEqualTo(dateField, cutoff).orderBy(dateField, Direction.ASCENDING)
+					.limit(boundedLimit).get().get();
+			return documentsWithIds(snapshot.getDocuments());
+		} catch (ExecutionException | InterruptedException e) {
+			Thread.currentThread().interrupt();
+			throw new FirestoreInteractionException("Error querying bounded stale documents from " + collection, e);
+		}
+	}
+
+	public List<Map<String, Object>> queryCollectionLimited(String collection, String field, Object value, int limit) {
+		int boundedLimit = Math.max(1, Math.min(limit, 50));
+		try {
+			QuerySnapshot snapshot = getFirestore().collection(collection).whereEqualTo(field, value)
+					.limit(boundedLimit).get().get();
+			return documentsWithIds(snapshot.getDocuments());
+		} catch (ExecutionException | InterruptedException e) {
+			Thread.currentThread().interrupt();
+			throw new FirestoreInteractionException("Error querying bounded documents from " + collection, e);
+		}
+	}
+
+	public boolean tryAcquireLease(String collection, String document, String owner, Date leaseUntil) {
+		DocumentReference reference = getFirestore().collection(collection).document(document);
+		try {
+			return getFirestore().runTransaction(transaction -> {
+				DocumentSnapshot snapshot = transaction.get(reference).get();
+				Timestamp now = Timestamp.now();
+				Timestamp existingLease = snapshot.exists() ? snapshot.getTimestamp("leaseUntil") : null;
+				if (existingLease != null && existingLease.compareTo(now) > 0) {
+					return false;
+				}
+				transaction.set(reference,
+						Map.of("owner", owner, "acquiredAt", now, "leaseUntil", Timestamp.of(leaseUntil)),
+						SetOptions.merge());
+				return true;
+			}).get();
+		} catch (ExecutionException | InterruptedException e) {
+			Thread.currentThread().interrupt();
+			throw new FirestoreInteractionException("Could not acquire maintenance lease " + document, e);
+		}
+	}
+
+	public void releaseLease(String collection, String document, String owner) {
+		DocumentReference reference = getFirestore().collection(collection).document(document);
+		try {
+			getFirestore().runTransaction(transaction -> {
+				DocumentSnapshot snapshot = transaction.get(reference).get();
+				if (!snapshot.exists() || !owner.equals(snapshot.getString("owner"))) {
+					return null;
+				}
+				Timestamp now = Timestamp.now();
+				transaction.set(reference, Map.of("leaseUntil", now, "releasedAt", now, "releasedBy", owner),
+						SetOptions.merge());
+				return null;
+			}).get();
+		} catch (InterruptedException e) {
+			Thread.currentThread().interrupt();
+			throw new FirestoreInteractionException("Interrupted while releasing maintenance lease " + document, e);
+		} catch (ExecutionException e) {
+			throw new FirestoreInteractionException("Could not release maintenance lease " + document, e);
+		}
+	}
+
+	private List<Map<String, Object>> documentsWithIds(List<QueryDocumentSnapshot> documents) {
+		List<Map<String, Object>> results = new ArrayList<>();
+		for (QueryDocumentSnapshot document : documents) {
+			Map<String, Object> data = document.getData();
+			data.putIfAbsent("id", document.getId());
+			results.add(data);
+		}
+		return results;
+	}
+
+	public List<Map<String, Object>> queryValidationExportEvents(java.time.Instant from, java.time.Instant to,
+			String clientSource, int limit) {
+		Query query = getFirestore().collection("validationEvents").whereEqualTo("clientSource", clientSource)
+				.whereGreaterThanOrEqualTo("occurredAt",
+						Timestamp.ofTimeSecondsAndNanos(from.getEpochSecond(), from.getNano()))
+				.whereLessThan("occurredAt", Timestamp.ofTimeSecondsAndNanos(to.getEpochSecond(), to.getNano()))
+				.orderBy("occurredAt");
+		return boundedExportQuery(query, limit, "collection=validationEvents, fields=[clientSource, occurredAt]");
+	}
+
+	public List<Map<String, Object>> queryValidationExportEvidence(String collection,
+			Map<String, java.util.Set<String>> links, int limit) {
+		Map<String, Map<String, Object>> rows = new java.util.LinkedHashMap<>();
+		int remaining = limit;
+		// Keep document-ID lookups out of mixed-field OR queries that require extra
+		// indexes.
+		for (var link : links.entrySet()) {
+			List<String> ids = new ArrayList<>(link.getValue());
+			for (int offset = 0; offset < ids.size(); offset += 30) {
+				var batch = ids.subList(offset, Math.min(offset + 30, ids.size()));
+				CollectionReference reference = getFirestore().collection(collection);
+				Query query = link.getKey().equals("__name__")
+						? reference.whereIn(com.google.cloud.firestore.FieldPath.documentId(), batch)
+						: reference.whereIn(link.getKey(), batch);
+				List<Map<String, Object>> matches = boundedExportQuery(query, remaining,
+						"collection=" + collection + ", fields=[" + link.getKey() + "], batch=" + (offset / 30 + 1));
+				remaining -= matches.size();
+				for (Map<String, Object> row : matches)
+					rows.put(String.valueOf(row.get("id")), row);
+			}
+		}
+		return new ArrayList<>(rows.values());
+	}
+
+	private List<Map<String, Object>> boundedExportQuery(Query query, int limit, String context) {
+		try {
+			List<Map<String, Object>> rows = documentsWithIds(query.limit(limit + 1).get().get().getDocuments());
+			if (rows.size() > limit)
+				throw new org.springframework.web.server.ResponseStatusException(
+						org.springframework.http.HttpStatus.UNPROCESSABLE_ENTITY,
+						"Export is too large. Use a shorter date range or fewer objective codes; no partial export was produced.");
+			return rows;
+		} catch (InterruptedException e) {
+			Thread.currentThread().interrupt();
+			throw new FirestoreInteractionException("Validation export interrupted (" + context + ")", e);
+		} catch (ExecutionException e) {
+			throw new FirestoreInteractionException("Validation export query failed (" + context + ")", e);
 		}
 	}
 
@@ -718,16 +1208,14 @@ public class FirebaseService {
 				recommendationsCollectionName);
 		try {
 			Firestore firestore = getFirestore();
-			WriteBatch batch = firestore.batch();
-			CollectionReference colRef = firestore.collection(recommendationsCollectionName);
-
-			for (LearningRecommendation recommendation : recommendations) {
-				DocumentReference docRef = colRef.document();
-				batch.set(docRef, Objects.requireNonNull(recommendation));
-			}
-
-			ApiFuture<List<WriteResult>> future = batch.commit();
-			future.get();
+			firestore.runTransaction(tx -> {
+				java.util.Set<String> ids = recommendations.stream().map(LearningRecommendation::getRecordingId)
+						.filter(Objects::nonNull).collect(java.util.stream.Collectors.toSet());
+				checkCancellation(tx, ids);
+				for (LearningRecommendation recommendation : recommendations)
+					tx.set(firestore.collection(recommendationsCollectionName).document(), recommendation);
+				return null;
+			}).get();
 
 			log.info("[{}] Successfully saved {} recommendations to Firestore.", recordingId, recommendations.size());
 		} catch (ExecutionException | InterruptedException e) {
@@ -786,7 +1274,7 @@ public class FirebaseService {
 		}
 	}
 
-	private AudioMetadata fromDocumentSnapshot(DocumentSnapshot document) {
+	AudioMetadata fromDocumentSnapshot(DocumentSnapshot document) {
 		if (document == null || !document.exists()) {
 			log.warn("Attempted to map null or non-existent document snapshot.");
 			return null;
@@ -816,6 +1304,13 @@ public class FirebaseService {
 			metadata.setDurationSeconds(getInteger(data, "durationSeconds", document.getId()));
 			metadata.setLastUpdated(getTimestamp(data, "lastUpdated", document.getId()));
 			metadata.setFailureReason(getString(data, "failureReason", document.getId()));
+			metadata.setClientSource(getString(data, "clientSource", document.getId()));
+			metadata.setMeasurementIncomplete(getBoolean(data, "measurementIncomplete", document.getId(), false));
+			metadata.setAudioFingerprint(getString(data, "audioFingerprint", document.getId()));
+			Integer processingAttempt = getInteger(data, "processingAttempt", document.getId());
+			metadata.setProcessingAttempt(processingAttempt == null ? 1 : processingAttempt);
+			metadata.setAttemptId(getString(data, "attemptId", document.getId()));
+			metadata.setStudySessionId(getString(data, "studySessionId", document.getId()));
 
 			String statusStr = getString(data, "status", document.getId());
 			if (StringUtils.hasText(statusStr)) {
@@ -1201,6 +1696,24 @@ public class FirebaseService {
 			if (e instanceof InterruptedException)
 				Thread.currentThread().interrupt();
 			throw e;
+		}
+	}
+
+	private void invalidateAudioMetadataCaches(String collection, String metadataId) {
+		if (!Objects.equals(audioMetadataCollectionName, collection)) {
+			return;
+		}
+		try {
+			Cache byIdCache = cacheManager.getCache(CACHE_METADATA_BY_ID);
+			if (byIdCache != null && metadataId != null) {
+				byIdCache.evict(metadataId);
+			}
+			Cache byUserCache = cacheManager.getCache(CACHE_METADATA_BY_USER);
+			if (byUserCache != null) {
+				byUserCache.clear();
+			}
+		} catch (RuntimeException e) {
+			log.warn("Failed to invalidate audio metadata caches for {}: {}", metadataId, e.getMessage());
 		}
 	}
 }

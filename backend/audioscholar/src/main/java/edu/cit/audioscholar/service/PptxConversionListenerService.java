@@ -1,5 +1,6 @@
 package edu.cit.audioscholar.service;
 
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
@@ -10,7 +11,6 @@ import java.util.concurrent.locks.ReentrantLock;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.amqp.rabbit.annotation.RabbitListener;
-import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.stereotype.Service;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -28,22 +28,36 @@ public class PptxConversionListenerService {
 
 	private final FirebaseService firebaseService;
 	private final NhostStorageService nhostStorageService;
-	private final ConvertApiService convertApiService;
-	private final RabbitTemplate rabbitTemplate;
+	private final PptxConversionProvider pptxConversionProvider;
+	private final ConfirmedRabbitPublisher confirmedRabbitPublisher;
+	private final ProcessingStageClaimService stageClaimService;
 	@SuppressWarnings("unused")
 	private final ObjectMapper objectMapper;
+	private final ValidationEventService validationEvents;
 	private final Map<String, Lock> metadataLocks = new ConcurrentHashMap<>();
 
 	public PptxConversionListenerService(FirebaseService firebaseService, NhostStorageService nhostStorageService,
-			ConvertApiService convertApiService, RabbitTemplate rabbitTemplate, ObjectMapper objectMapper) {
-		this.firebaseService = firebaseService;
-		this.nhostStorageService = nhostStorageService;
-		this.convertApiService = convertApiService;
-		this.rabbitTemplate = rabbitTemplate;
-		this.objectMapper = objectMapper;
+			PptxConversionProvider pptxConversionProvider, ConfirmedRabbitPublisher confirmedRabbitPublisher,
+			ObjectMapper objectMapper, ProcessingStageClaimService stageClaimService) {
+		this(firebaseService, nhostStorageService, pptxConversionProvider, confirmedRabbitPublisher, objectMapper,
+				stageClaimService, null);
 	}
 
-	@RabbitListener(queues = RabbitMQConfig.PPTX_CONVERSION_QUEUE_NAME)
+	@org.springframework.beans.factory.annotation.Autowired
+	public PptxConversionListenerService(FirebaseService firebaseService, NhostStorageService nhostStorageService,
+			PptxConversionProvider pptxConversionProvider, ConfirmedRabbitPublisher confirmedRabbitPublisher,
+			ObjectMapper objectMapper, ProcessingStageClaimService stageClaimService,
+			ValidationEventService validationEvents) {
+		this.firebaseService = firebaseService;
+		this.nhostStorageService = nhostStorageService;
+		this.pptxConversionProvider = pptxConversionProvider;
+		this.confirmedRabbitPublisher = confirmedRabbitPublisher;
+		this.objectMapper = objectMapper;
+		this.stageClaimService = stageClaimService;
+		this.validationEvents = validationEvents;
+	}
+
+	@RabbitListener(queues = RabbitMQConfig.PPTX_CONVERSION_QUEUE_NAME, containerFactory = "pptxContainerFactory")
 	public void handlePptxConversion(AudioProcessingMessage messageDto) {
 		String metadataId = messageDto.getMetadataId();
 		logger.info("Processing PPTX conversion for metadata ID: {}", metadataId);
@@ -73,7 +87,18 @@ public class PptxConversionListenerService {
 				return;
 			}
 
-			updateStatus(metadataId, ProcessingStatus.PDF_CONVERTING_API, null);
+			ProcessingStageClaimService.ClaimResult claim = stageClaimService.claim(metadataId,
+					ProcessingStatus.PDF_CONVERTING, "PDF_CONVERTING",
+					EnumSet.of(ProcessingStatus.UPLOAD_IN_PROGRESS, ProcessingStatus.PROCESSING_QUEUED),
+					EnumSet.of(ProcessingStatus.SUMMARIZATION_QUEUED, ProcessingStatus.SUMMARIZING,
+							ProcessingStatus.SUMMARY_COMPLETE, ProcessingStatus.RECOMMENDATIONS_QUEUED,
+							ProcessingStatus.GENERATING_RECOMMENDATIONS, ProcessingStatus.COMPLETE,
+							ProcessingStatus.COMPLETED_WITH_WARNINGS, ProcessingStatus.FAILED));
+			if (!claim.claimed()) {
+				logger.info("Skipping PPTX conversion for {} because claim was not acquired: {}", metadataId,
+						claim.reason());
+				return;
+			}
 
 			metadataMap = firebaseService.getData(firebaseService.getAudioMetadataCollectionName(), metadataId);
 			metadata = AudioMetadata.fromMap(metadataMap);
@@ -95,18 +120,25 @@ public class PptxConversionListenerService {
 					pptxUrlUpdate);
 			logger.info("Updated AudioMetadata with PPTX URL for ID: {}", metadataId);
 
-			logger.info("Starting PPTX to PDF conversion using ConvertAPI for file: {}", pptxUrl);
-			String pdfUrl = convertApiService.convertPptxUrlToPdfUrl(pptxUrl);
-			logger.info("PPTX to PDF conversion successful. PDF URL: {}", pdfUrl);
+			logger.info("Starting PPTX to PDF conversion using configured provider for file: {}", pptxUrl);
+			PptxConversionResult conversionResult = pptxConversionProvider.convert(metadata);
+			logger.info("PPTX to PDF conversion successful using {}. PDF URL: {}", conversionResult.providerName(),
+					conversionResult.pdfUrl());
 
 			Map<String, Object> updates = new HashMap<>();
-			updates.put("convertApiPdfUrl", pdfUrl);
-			updates.put("generatedPdfUrl", pdfUrl);
+			updates.put("generatedPdfNhostFileId", conversionResult.pdfFileId());
+			updates.put("generatedPdfUrl", conversionResult.pdfUrl());
 			updates.put("pdfConversionComplete", true);
 			updates.put("status", ProcessingStatus.PDF_CONVERSION_COMPLETE.name());
 			updates.put("lastUpdated", Timestamp.now());
 
-			firebaseService.updateDataWithMap(firebaseService.getAudioMetadataCollectionName(), metadataId, updates);
+			try {
+				firebaseService.updateDataWithMap(firebaseService.getAudioMetadataCollectionName(), metadataId,
+						updates);
+			} finally {
+				if (conversionResult.pdfFileId() != null && firebaseService.isProcessingCancelled(metadataId))
+					nhostStorageService.deleteFile(conversionResult.pdfFileId());
+			}
 			logger.info("AudioMetadata updated with PDF details and status PDF_CONVERSION_COMPLETE for ID: {}",
 					metadataId);
 
@@ -141,8 +173,7 @@ public class PptxConversionListenerService {
 				message.put("metadataId", metadataId);
 				message.put("messageId", UUID.randomUUID().toString());
 
-				rabbitTemplate.convertAndSend(RabbitMQConfig.PROCESSING_EXCHANGE_NAME,
-						RabbitMQConfig.SUMMARIZATION_ROUTING_KEY, message);
+				confirmedRabbitPublisher.publishToProcessingExchange(RabbitMQConfig.SUMMARIZATION_ROUTING_KEY, message);
 				logger.info("Sent message to summarization queue for metadata ID: {}", metadataId);
 			} else {
 				logger.info(
@@ -158,8 +189,8 @@ public class PptxConversionListenerService {
 					transcriptionMessage.setMetadataId(metadataId);
 					transcriptionMessage.setUserId(metadata.getUserId());
 
-					rabbitTemplate.convertAndSend(RabbitMQConfig.PROCESSING_EXCHANGE_NAME,
-							RabbitMQConfig.TRANSCRIPTION_ROUTING_KEY, transcriptionMessage);
+					confirmedRabbitPublisher.publishToProcessingExchange(RabbitMQConfig.TRANSCRIPTION_ROUTING_KEY,
+							transcriptionMessage);
 					logger.info("Sent retry message to transcription queue for metadata ID: {}", metadataId);
 				}
 			}
@@ -186,6 +217,8 @@ public class PptxConversionListenerService {
 			}
 
 			firebaseService.updateDataWithMap(firebaseService.getAudioMetadataCollectionName(), metadataId, updates);
+			if (status == ProcessingStatus.FAILED && validationEvents != null)
+				validationEvents.emitAttemptTerminal(metadataId, ProcessingStatus.FAILED);
 			logger.info("Updated status to {} for metadata ID: {}", status, metadataId);
 		} catch (Exception e) {
 			logger.error("Failed to update status for metadata ID: {}", metadataId, e);

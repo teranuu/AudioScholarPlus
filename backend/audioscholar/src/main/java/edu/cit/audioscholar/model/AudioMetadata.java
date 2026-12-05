@@ -28,6 +28,15 @@ public class AudioMetadata {
 	private String recordingId;
 	private String summaryId;
 	private String outputType;
+	private String clientSource = "UNKNOWN";
+	private String transcriptionProvider;
+	public String getTranscriptionProvider() {
+		return transcriptionProvider;
+	}
+	public void setTranscriptionProvider(String value) {
+		transcriptionProvider = value;
+	}
+	private boolean measurementIncomplete;
 	private QualityReport qualityReport;
 	private String transcriptText;
 	private List<TranscriptSegment> transcriptSegments = new ArrayList<>();
@@ -37,6 +46,9 @@ public class AudioMetadata {
 	private Long estimatedGeminiAudioTokens;
 	private Long estimatedSummaryInputTokens;
 	private String audioFingerprint;
+	private Integer processingAttempt = 1;
+	private String attemptId;
+	private String studySessionId;
 	private String contextFingerprint;
 	private Integer favoriteCount;
 	private Timestamp lastUpdated;
@@ -209,6 +221,18 @@ public class AudioMetadata {
 	public void setOutputType(String outputType) {
 		this.outputType = outputType;
 	}
+	public String getClientSource() {
+		return clientSource;
+	}
+	public void setClientSource(String value) {
+		clientSource = value;
+	}
+	public boolean isMeasurementIncomplete() {
+		return measurementIncomplete;
+	}
+	public void setMeasurementIncomplete(boolean value) {
+		measurementIncomplete = value;
+	}
 
 	public QualityReport getQualityReport() {
 		return qualityReport;
@@ -280,6 +304,24 @@ public class AudioMetadata {
 
 	public void setAudioFingerprint(String audioFingerprint) {
 		this.audioFingerprint = audioFingerprint;
+	}
+	public Integer getProcessingAttempt() {
+		return processingAttempt == null ? 1 : processingAttempt;
+	}
+	public void setProcessingAttempt(Integer value) {
+		processingAttempt = value;
+	}
+	public String getAttemptId() {
+		return attemptId;
+	}
+	public void setAttemptId(String value) {
+		attemptId = value;
+	}
+	public String getStudySessionId() {
+		return studySessionId;
+	}
+	public void setStudySessionId(String value) {
+		studySessionId = value;
 	}
 
 	public String getContextFingerprint() {
@@ -521,6 +563,9 @@ public class AudioMetadata {
 			map.put("summaryId", summaryId);
 		if (outputType != null)
 			map.put("outputType", outputType);
+		map.put("clientSource", clientSource);
+		map.put("transcriptionProvider", transcriptionProvider);
+		map.put("measurementIncomplete", measurementIncomplete);
 		if (qualityReport != null)
 			map.put("qualityReport", qualityReport.toMap());
 		if (transcriptText != null)
@@ -539,6 +584,11 @@ public class AudioMetadata {
 			map.put("estimatedSummaryInputTokens", estimatedSummaryInputTokens);
 		if (audioFingerprint != null)
 			map.put("audioFingerprint", audioFingerprint);
+		map.put("processingAttempt", getProcessingAttempt());
+		if (attemptId != null)
+			map.put("attemptId", attemptId);
+		if (studySessionId != null)
+			map.put("studySessionId", studySessionId);
 		if (contextFingerprint != null)
 			map.put("contextFingerprint", contextFingerprint);
 		if (favoriteCount != null)
@@ -619,6 +669,9 @@ public class AudioMetadata {
 		meta.setRecordingId((String) map.get("recordingId"));
 		meta.setSummaryId((String) map.get("summaryId"));
 		meta.setOutputType((String) map.get("outputType"));
+		meta.setClientSource((String) map.getOrDefault("clientSource", "UNKNOWN"));
+		meta.setTranscriptionProvider((String) map.get("transcriptionProvider"));
+		meta.setMeasurementIncomplete(Boolean.TRUE.equals(map.get("measurementIncomplete")));
 		Object qualityReportObj = map.get("qualityReport");
 		if (qualityReportObj instanceof Map) {
 			@SuppressWarnings("unchecked")
@@ -656,6 +709,10 @@ public class AudioMetadata {
 			meta.setEstimatedSummaryInputTokens(((Number) estimatedSummaryTokensObj).longValue());
 		}
 		meta.setAudioFingerprint((String) map.get("audioFingerprint"));
+		Object attempt = map.get("processingAttempt");
+		meta.setProcessingAttempt(attempt instanceof Number n ? n.intValue() : 1);
+		meta.setAttemptId((String) map.get("attemptId"));
+		meta.setStudySessionId((String) map.get("studySessionId"));
 		meta.setContextFingerprint((String) map.get("contextFingerprint"));
 		Object favoriteCountObj = map.get("favoriteCount");
 		if (favoriteCountObj instanceof Number) {

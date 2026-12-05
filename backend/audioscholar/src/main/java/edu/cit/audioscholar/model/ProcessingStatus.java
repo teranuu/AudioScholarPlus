@@ -4,6 +4,7 @@ package edu.cit.audioscholar.model;
  * Represents the various stages an audio file goes through during processing.
  */
 public enum ProcessingStatus {
+	ACCEPTED, // Multi-source request validated and accepted before durable queueing
 	UPLOAD_PENDING, // Initial state after request, before Nhost upload starts
 	UPLOAD_IN_PROGRESS, // File(s) currently being uploaded to Nhost
 	UPLOADED, // Both files successfully uploaded to Nhost
@@ -23,6 +24,7 @@ public enum ProcessingStatus {
 	RECOMMENDATIONS_QUEUED, // Message sent to recommendations queue
 	GENERATING_RECOMMENDATIONS, // Generating learning recommendations
 	COMPLETE, // Process finished successfully, all steps done
+	INCOMPLETE, // Multi-source content exists, but required evidence or processing is missing
 	COMPLETED_WITH_WARNINGS, // Process finished, but with non-critical failures (e.g. recommendations
 								// skipped)
 	FAILED // An error occurred at some stage

@@ -3,6 +3,10 @@ package edu.cit.audioscholar.service;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -22,6 +26,7 @@ import org.springframework.http.HttpMethod;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.stereotype.Service;
+import org.springframework.util.StringUtils;
 import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.web.client.HttpServerErrorException;
 import org.springframework.web.client.HttpStatusCodeException;
@@ -55,6 +60,18 @@ public class GeminiService {
 	@Value("${gemini.api.model.summarization:gemini-2.5-flash}")
 	private String summarizationModelName;
 
+	@Value("${gemini.transcription.models:gemini-2.5-flash}")
+	private String transcriptionModels;
+
+	@Value("${gemini.files.poll-interval-ms:2000}")
+	private long filePollIntervalMs;
+
+	@Value("${gemini.files.ready-timeout-ms:180000}")
+	private long fileReadyTimeoutMs;
+
+	@Value("${gemini.keys.cooldown:60s}")
+	private Duration geminiCooldown;
+
 	private static final String API_BASE_URL = "https://generativelanguage.googleapis.com";
 	private static final String FILES_API_UPLOAD_PATH = "/upload/v1beta/files";
 	private static final String FILES_API_BASE_URL = API_BASE_URL;
@@ -82,20 +99,21 @@ public class GeminiService {
 	private final ObjectMapper objectMapper = new ObjectMapper();
 	private final GeminiSmartRotationService rotationService;
 	private final PromptTemplateService promptTemplateService;
-	private final GeminiBudgetService geminiBudgetService;
+	private final GeminiRequestGovernor requestGovernor;
 	private final AudioProcessingGuardrailService guardrailService;
+	private final GeminiRateLimitParser rateLimitParser = new GeminiRateLimitParser(objectMapper);
 
 	@Value("${gemini.rotation.max-cycles:2}")
 	private int rotationMaxCycles;
 
 	public GeminiService(RestTemplate restTemplate, KeyRotationManager keyRotationManager,
 			GeminiSmartRotationService rotationService, PromptTemplateService promptTemplateService,
-			GeminiBudgetService geminiBudgetService, AudioProcessingGuardrailService guardrailService) {
+			GeminiRequestGovernor requestGovernor, AudioProcessingGuardrailService guardrailService) {
 		this.restTemplate = restTemplate;
 		this.keyRotationManager = keyRotationManager;
 		this.rotationService = rotationService;
 		this.promptTemplateService = promptTemplateService;
-		this.geminiBudgetService = geminiBudgetService;
+		this.requestGovernor = requestGovernor;
 		this.guardrailService = guardrailService;
 	}
 
@@ -106,13 +124,15 @@ public class GeminiService {
 		try {
 			long estimatedInputTokens = guardrailService.validateSummaryInput(promptText + "\n" + transcriptText, 0);
 			return rotationService.executeWithRotation(targetModel -> {
+				String currentKey = keyRotationManager.getKey(KeyProvider.GEMINI);
 				try {
-					String currentKey = keyRotationManager.getKey(KeyProvider.GEMINI);
-					reserveGemini("summarization.generateContent", estimatedInputTokens, null);
+					reserveGemini("summarization.generateContent", estimatedInputTokens, null, targetModel);
 					String result = callGeminiSummarizationAPISingleModel(promptText, transcriptText, targetModel,
 							currentKey);
 					keyRotationManager.reportSuccess(KeyProvider.GEMINI, currentKey);
 					return result;
+				} catch (HttpClientErrorException.TooManyRequests e) {
+					throw providerRateLimit(targetModel, currentKey, e);
 				} catch (Exception e) {
 					if (e instanceof HttpClientErrorException) {
 						int code = ((HttpClientErrorException) e).getStatusCode().value();
@@ -125,6 +145,8 @@ public class GeminiService {
 					throw new RuntimeException(e);
 				}
 			}, rotationMaxCycles);
+		} catch (GeminiBudgetExceededException e) {
+			throw e;
 		} catch (Exception e) {
 			log.error("Unexpected error in enhanced summarization API: {}", e.getMessage(), e);
 			return createErrorResponse("Unexpected Error", e.getMessage());
@@ -208,6 +230,11 @@ public class GeminiService {
 	 * Enhanced transcription API with fallback and retry
 	 */
 	public String callGeminiTranscriptionAPIWithFallback(Path audioFilePath, String fileName) throws IOException {
+		return callGeminiTranscriptionAPIWithFallback(audioFilePath, fileName, null);
+	}
+
+	public String callGeminiTranscriptionAPIWithFallback(Path audioFilePath, String fileName, String contextId)
+			throws IOException {
 		if (audioFilePath == null || !Files.exists(audioFilePath)) {
 			log.error("Audio file path is null or does not exist: {}", audioFilePath);
 			throw new IOException("Audio file path is null or does not exist: " + audioFilePath);
@@ -224,10 +251,12 @@ public class GeminiService {
 			String uploadKey = keyRotationManager.getKey(KeyProvider.GEMINI);
 			String fileUri = uploadFile(audioFilePath, mimeType, fileSize, displayName, uploadKey);
 			log.info("File uploaded successfully. URI: {}", fileUri);
+			waitForFileActive(fileUri, uploadKey);
 
 			String activeFileUri = fileUri;
 			String activeFileKey = uploadKey;
-			String result = transcribeActiveFile(activeFileUri, mimeType, activeFileKey, estimatedInputTokens);
+			String result = transcribeActiveFile(activeFileUri, mimeType, activeFileKey, estimatedInputTokens,
+					contextId);
 			keyRotationManager.reportSuccess(KeyProvider.GEMINI, activeFileKey);
 			return result;
 
@@ -241,48 +270,100 @@ public class GeminiService {
 		} catch (NonRetryableTaskException e) {
 			log.error("Gemini permanently rejected the transcription request: {}", e.getMessage(), e);
 			throw e;
+		} catch (HttpServerErrorException.ServiceUnavailable e) {
+			Duration retryDelay = retryDelay(e);
+			throw new GeminiRateLimitException("Gemini transcription service is temporarily unavailable",
+					Instant.now().plus(retryDelay), e);
+		} catch (ResourceAccessException e) {
+			throw new GeminiRateLimitException("Gemini transcription request failed due to a temporary network error",
+					Instant.now().plus(effectiveGeminiCooldown()), e);
 		} catch (Exception e) {
 			log.error("Unexpected error during enhanced transcription process: {}", e.getMessage(), e);
-			return createErrorResponse("Unexpected Transcription Error", e.getMessage());
+			throw new IOException("Unexpected transcription error: " + e.getMessage(), e);
 		}
 	}
 
-	private String transcribeActiveFile(String fileUri, String mimeType, String apiKey, long estimatedInputTokens)
-			throws GeminiRateLimitException {
-		RuntimeException lastFailure = null;
+	private String transcribeActiveFile(String fileUri, String mimeType, String apiKey, long estimatedInputTokens,
+			String contextId) throws GeminiRateLimitException {
 		GeminiRateLimitException lastRateLimit = null;
-		for (String model : transcriptionModels.split(",")) {
-			String normalizedModel = model.trim();
-			if (normalizedModel.isEmpty())
-				continue;
-			try {
-				reserveGemini("transcription.generateContent", estimatedInputTokens, null);
-				return callGeminiTranscriptionAPISingleModel(fileUri, mimeType, normalizedModel, apiKey);
-			} catch (HttpClientErrorException e) {
-				int statusCode = e.getStatusCode().value();
-				if (statusCode == 429) {
-					Duration retryDelay = retryDelay(e);
-					keyRotationManager.reportError(KeyProvider.GEMINI, apiKey, statusCode, retryDelay);
-					lastRateLimit = new GeminiRateLimitException("Gemini transcription quota is temporarily exhausted",
-							Instant.now().plus(retryDelay), e);
+		boolean attemptedModel = false;
+		for (int cycle = 1; cycle <= rotationMaxCycles; cycle++) {
+			for (String model : transcriptionModels.split(",")) {
+				String normalizedModel = model.trim();
+				if (normalizedModel.isEmpty())
 					continue;
+				attemptedModel = true;
+				try {
+					reserveGemini("transcription.generateContent", estimatedInputTokens, contextId, normalizedModel);
+					return callGeminiTranscriptionAPISingleModel(fileUri, mimeType, normalizedModel, apiKey);
+				} catch (HttpClientErrorException e) {
+					int statusCode = e.getStatusCode().value();
+					if (statusCode == 429) {
+						GeminiRateLimitParser.RateLimitInfo limit = recordProviderRateLimit(normalizedModel, apiKey, e);
+						lastRateLimit = new GeminiRateLimitException(
+								"Gemini transcription quota is temporarily exhausted", limit.retryAt(), e);
+						continue;
+					}
+					keyRotationManager.reportError(KeyProvider.GEMINI, apiKey, statusCode);
+					throw new NonRetryableTaskException(
+							"Gemini rejected the transcription request with status " + statusCode, e);
+				} catch (HttpServerErrorException.ServiceUnavailable e) {
+					Duration retryDelay = retryDelay(e);
+					lastRateLimit = new GeminiRateLimitException(
+							"Gemini transcription service is temporarily unavailable", Instant.now().plus(retryDelay),
+							e);
+				} catch (HttpServerErrorException e) {
+					Duration retryDelay = retryDelay(e);
+					lastRateLimit = new GeminiRateLimitException(
+							"Gemini transcription service returned a temporary server error",
+							Instant.now().plus(retryDelay), e);
+				} catch (ResourceAccessException e) {
+					lastRateLimit = new GeminiRateLimitException(
+							"Gemini transcription request failed due to a temporary network error",
+							Instant.now().plus(effectiveGeminiCooldown()), e);
+				} catch (GeminiBudgetExceededException e) {
+					lastRateLimit = new GeminiRateLimitException(e.getMessage(), e.getRetryAt(), e);
 				}
-				keyRotationManager.reportError(KeyProvider.GEMINI, apiKey, statusCode);
-				throw new NonRetryableTaskException(
-						"Gemini rejected the transcription request with status " + statusCode, e);
-			} catch (HttpServerErrorException e) {
-				lastFailure = e;
-			} catch (GeminiBudgetExceededException e) {
-				lastRateLimit = new GeminiRateLimitException(e.getMessage(), e.getRetryAt(), e);
 			}
 		}
 		if (lastRateLimit != null) {
 			throw lastRateLimit;
 		}
-		throw lastFailure != null ? lastFailure : new IllegalStateException("No transcription models configured");
+		throw new IllegalStateException(
+				attemptedModel ? "All transcription models failed" : "No transcription models configured");
 	}
 
 	private Duration retryDelay(HttpClientErrorException exception) {
+		return retryDelay((RestClientResponseException) exception);
+	}
+
+	private GeminiBudgetExceededException providerRateLimit(String model, String apiKey,
+			HttpClientErrorException exception) {
+		GeminiRateLimitParser.RateLimitInfo limit = recordProviderRateLimit(model, apiKey, exception);
+		return new GeminiBudgetExceededException(
+				"Gemini " + limit.dimension() + " quota unavailable for model " + limit.model(), limit.retryAt());
+	}
+
+	private GeminiRateLimitParser.RateLimitInfo recordProviderRateLimit(String model, String apiKey,
+			HttpClientErrorException exception) {
+		GeminiRateLimitParser.RateLimitInfo limit = rateLimitParser.parse(exception, model);
+		String detail = limit.quotaId() != null ? limit.quotaId() : limit.quotaMetric();
+		try {
+			requestGovernor.recordProviderRateLimit(limit.model(), limit.dimension(), limit.retryAt(),
+					limit.quotaLimit(), detail);
+			// API keys share project quota. Blocking the key would incorrectly prevent a
+			// different model from being tried. Block the provider model and its alias.
+			if (!limit.model().equalsIgnoreCase(model))
+				requestGovernor.recordProviderRateLimit(model, limit.dimension(), limit.retryAt(), limit.quotaLimit(),
+						detail);
+		} catch (RuntimeException persistenceFailure) {
+			log.error("Could not persist Gemini provider quota state model={} retryAt={}", model, limit.retryAt(),
+					persistenceFailure);
+		}
+		return limit;
+	}
+
+	private Duration retryDelay(RestClientResponseException exception) {
 		HttpHeaders headers = exception.getResponseHeaders();
 		if (headers != null) {
 			String retryAfter = headers.getFirst(HttpHeaders.RETRY_AFTER);
@@ -300,7 +381,11 @@ public class GeminiService {
 				}
 			}
 		}
-		return geminiCooldown;
+		return effectiveGeminiCooldown();
+	}
+
+	private Duration effectiveGeminiCooldown() {
+		return geminiCooldown != null ? geminiCooldown : Duration.ofSeconds(60);
 	}
 
 	/**
@@ -513,7 +598,8 @@ public class GeminiService {
 						.queryParam("key", currentKey).buildAndExpand(TRANSCRIPTION_MODEL_NAME).toUriString();
 
 				try {
-					reserveGemini("legacy-transcription.generateContent", estimatedInputTokens, null);
+					reserveGemini("legacy-transcription.generateContent", estimatedInputTokens, null,
+							transcriptionModelName);
 					ResponseEntity<String> response = restTemplate.exchange(generateContentUrl, HttpMethod.POST,
 							requestEntity, String.class);
 					keyRotationManager.reportSuccess(KeyProvider.GEMINI, currentKey);
@@ -620,7 +706,6 @@ public class GeminiService {
 
 	private String uploadFile(Path filePath, String mimeType, long fileSize, String displayName, String apiKey)
 			throws IOException, ApiException {
-		reserveGemini("files.upload", 0, null);
 		String initiateUrl = UriComponentsBuilder.fromUriString(FILES_API_BASE_URL + FILES_API_UPLOAD_PATH)
 				.queryParam("key", apiKey).toUriString();
 
@@ -747,8 +832,8 @@ public class GeminiService {
 		}
 	}
 
-	private void reserveGemini(String operation, long inputTokens, String contextId) {
-		geminiBudgetService.reserve(operation, inputTokens, null, contextId);
+	private void reserveGemini(String operation, long inputTokens, String contextId, String model) {
+		requestGovernor.acquire(operation, inputTokens, contextId, model);
 	}
 
 	public String callGeminiSummarizationAPI(String promptText, String transcriptText) {
@@ -801,7 +886,8 @@ public class GeminiService {
 			String summarizationUrl = UriComponentsBuilder.fromUriString(API_BASE_URL + GENERATE_CONTENT_PATH)
 					.queryParam("key", currentKey).buildAndExpand(SUMMARIZATION_MODEL_NAME).toUriString();
 			try {
-				reserveGemini("legacy-summarization.generateContent", estimatedInputTokens, null);
+				reserveGemini("legacy-summarization.generateContent", estimatedInputTokens, null,
+						summarizationModelName);
 				ResponseEntity<String> response = restTemplate.exchange(summarizationUrl, HttpMethod.POST,
 						requestEntity, String.class);
 				keyRotationManager.reportSuccess(KeyProvider.GEMINI, currentKey);
@@ -898,13 +984,15 @@ public class GeminiService {
 			final String finalPdfFileUri = pdfFileUri;
 
 			return rotationService.executeWithRotation(targetModel -> {
+				String currentKey = keyRotationManager.getKey(KeyProvider.GEMINI);
 				try {
-					String currentKey = keyRotationManager.getKey(KeyProvider.GEMINI);
-					reserveGemini("summary-with-pdf.generateContent", estimatedInputTokens, metadataId);
+					reserveGemini("summary-with-pdf.generateContent", estimatedInputTokens, metadataId, targetModel);
 					String result = callGeminiSummarizationWithPdfContextSingleModel(transcriptText, finalPdfFileUri,
 							metadataId, targetModel, currentKey, outputType);
 					keyRotationManager.reportSuccess(KeyProvider.GEMINI, currentKey);
 					return result;
+				} catch (HttpClientErrorException.TooManyRequests e) {
+					throw providerRateLimit(targetModel, currentKey, e);
 				} catch (Exception e) {
 					if (e instanceof RuntimeException)
 						throw (RuntimeException) e;
@@ -912,6 +1000,8 @@ public class GeminiService {
 				}
 			}, rotationMaxCycles);
 
+		} catch (GeminiBudgetExceededException e) {
+			throw e;
 		} catch (IOException e) {
 			log.error("[{}] IOException during PDF upload: {}", metadataId, e.getMessage(), e);
 			return createErrorResponse("File Handling Error", "Error processing PDF file: " + e.getMessage());
@@ -1023,13 +1113,16 @@ public class GeminiService {
 			long estimatedInputTokens = guardrailService.validateSummaryInput(transcriptText, 0);
 
 			return rotationService.executeWithRotation(targetModel -> {
+				String currentKey = keyRotationManager.getKey(KeyProvider.GEMINI);
 				try {
-					String currentKey = keyRotationManager.getKey(KeyProvider.GEMINI);
-					reserveGemini("summary-with-google-file.generateContent", estimatedInputTokens, metadataId);
+					reserveGemini("summary-with-google-file.generateContent", estimatedInputTokens, metadataId,
+							targetModel);
 					String result = callGeminiSummarizationWithPdfContextSingleModel(transcriptText, googleFileUri,
 							metadataId, targetModel, currentKey, outputType);
 					keyRotationManager.reportSuccess(KeyProvider.GEMINI, currentKey);
 					return result;
+				} catch (HttpClientErrorException.TooManyRequests e) {
+					throw providerRateLimit(targetModel, currentKey, e);
 				} catch (Exception e) {
 					if (e instanceof RuntimeException)
 						throw (RuntimeException) e;
@@ -1048,7 +1141,7 @@ public class GeminiService {
 
 		if (jsonNode.has("error")) {
 			String errorMessage = jsonNode.path("error").path("message").asText("Unknown API error");
-			log.error("Gemini API returned an error object: {}", rawResponse);
+			log.error("Gemini API returned an error object (messageLength={})", errorMessage.length());
 			throw new ApiException("Gemini API Error: " + errorMessage);
 		}
 
@@ -1081,31 +1174,31 @@ public class GeminiService {
 				JsonNode firstPart = firstCandidate.path("content").path("parts").get(0);
 				if (firstPart.has("text")) {
 					String jsonResponse = firstPart.path("text").asText();
-					String transcript = extractTranscriptFromJsonResponse(jsonResponse);
-					if (transcript != null) {
-						return transcript;
-					}
-
 					try {
 						JsonNode responseNode = objectMapper.readTree(jsonResponse);
+						if (responseNode.has("transcript"))
+							return responseNode.path("transcript").asText();
 						if (responseNode.has("summaryText")) {
 							log.info("Found valid summarization JSON structure with summaryText field");
 							return jsonResponse;
 						}
 					} catch (JsonProcessingException e) {
-						log.warn("Could not parse inner JSON response: {}", e.getMessage());
+						log.debug("Gemini candidate text is not bare JSON; returning it to the stage parser");
+						String partialTranscript = extractPartialTranscriptFromIncompleteJson(jsonResponse);
+						if (partialTranscript != null && !partialTranscript.isBlank())
+							return partialTranscript;
 					}
+					if (!jsonResponse.isBlank())
+						return jsonResponse;
 				}
 			} else {
-				log.warn(
-						"First candidate in Gemini response does not contain expected content/parts structure. Candidate: {}",
-						firstCandidate.toString());
+				log.warn("First Gemini candidate does not contain the expected content/parts structure");
 				throw new ApiException("Invalid response structure: Missing 'content' or 'parts' in candidate.");
 			}
 		}
 
-		log.warn("Could not extract text from Gemini standard response structure (no valid candidates found): {}",
-				rawResponse);
+		log.warn("Could not extract text from Gemini standard response structure (candidateCount={})",
+				jsonNode.path("candidates").isArray() ? jsonNode.path("candidates").size() : 0);
 		throw new ApiException("No valid candidates found in Gemini response.");
 	}
 
@@ -1138,6 +1231,21 @@ public class GeminiService {
 	}
 
 	public String callSimpleTextAPI(String promptText) {
+		return callSimpleTextAPI(promptText, null, "simple-text.generateContent");
+	}
+
+	public String callSimpleTextAPI(String promptText, String contextId, String operation) {
+		return callSimpleTextAPI(promptText, contextId, operation, null);
+	}
+
+	public String callSimpleTextAPI(String promptText, String contextId, String operation,
+			Map<String, Object> responseSchema) {
+		return callValidatedTextAPI(promptText, contextId, operation, responseSchema,
+				java.util.function.Function.identity());
+	}
+
+	public <T> T callValidatedTextAPI(String promptText, String contextId, String operation,
+			Map<String, Object> responseSchema, java.util.function.Function<String, T> validate) {
 		HttpHeaders headers = new HttpHeaders();
 		headers.setContentType(MediaType.APPLICATION_JSON);
 
@@ -1147,8 +1255,15 @@ public class GeminiService {
 		List<Object> contents = List.of(content);
 
 		Map<String, Object> generationConfig = new HashMap<>();
-		generationConfig.put("temperature", 0.7);
+		boolean multiSourceOperation = StringUtils.hasText(contextId) && StringUtils.hasText(operation)
+				&& operation.startsWith("multi-source.");
+		generationConfig.put("temperature", multiSourceOperation ? 0.2 : 0.7);
 		generationConfig.put("maxOutputTokens", MAX_OUTPUT_TOKENS_TRANSCRIPTION);
+		if (multiSourceOperation) {
+			generationConfig.put("responseMimeType", "application/json");
+			if (responseSchema != null && !responseSchema.isEmpty())
+				generationConfig.put("responseSchema", responseSchema);
+		}
 
 		Map<String, Object> requestBody = new HashMap<>();
 		requestBody.put("contents", contents);
@@ -1156,71 +1271,46 @@ public class GeminiService {
 
 		HttpEntity<Map<String, Object>> requestEntity = new HttpEntity<>(requestBody, headers);
 
-		log.info("Calling Gemini Simple Text API (Model: {})", TRANSCRIPTION_MODEL_NAME);
-
-		for (int attempt = 1; attempt <= MAX_RETRIES; attempt++) {
+		log.info("Calling Gemini text API with configured model rotation for {}", operation);
+		return rotationService.executeWithRotation(targetModel -> {
 			String currentKey = keyRotationManager.getKey(KeyProvider.GEMINI);
-			String simpleTextUrl = UriComponentsBuilder.fromUriString(API_BASE_URL + GENERATE_CONTENT_PATH)
-					.queryParam("key", currentKey).buildAndExpand(TRANSCRIPTION_MODEL_NAME).toUriString();
-
+			String url = UriComponentsBuilder.fromUriString(API_BASE_URL + GENERATE_CONTENT_PATH)
+					.queryParam("key", currentKey).buildAndExpand(targetModel).toUriString();
 			try {
-				ResponseEntity<String> response = restTemplate.exchange(simpleTextUrl, HttpMethod.POST, requestEntity,
-						String.class);
+				long estimatedInputTokens = guardrailService.validateSummaryInput(promptText, 0);
+				reserveGemini(operation, estimatedInputTokens, contextId, targetModel);
+				long providerStarted = System.nanoTime();
+				ResponseEntity<String> response;
+				try {
+					response = restTemplate.exchange(url, HttpMethod.POST, requestEntity, String.class);
+				} finally {
+					log.info("Gemini text provider operation={} model={} httpElapsedMs={}", operation, targetModel,
+							java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - providerStarted));
+				}
 				keyRotationManager.reportSuccess(KeyProvider.GEMINI, currentKey);
-				log.info("Gemini Simple Text API call successful on attempt {} using model {}. Status: {}", attempt,
-						TRANSCRIPTION_MODEL_NAME, response.getStatusCode());
-
 				String responseBody = response.getBody();
-				if (responseBody == null || responseBody.isBlank()) {
-					log.warn("Gemini Simple Text API returned successful status ({}) but empty body.",
-							response.getStatusCode());
-					if (attempt == MAX_RETRIES) {
-						return createErrorResponse("Empty Response",
-								"API returned success status but no content after retries.");
-					}
-					sleepForRetry(attempt);
-					continue;
+				if (responseBody == null || responseBody.isBlank())
+					throw new InvalidModelOutputException("Gemini returned an empty text response");
+				long parseStarted = System.nanoTime();
+				try {
+					JsonNode envelope = objectMapper.readTree(responseBody);
+					if ("MAX_TOKENS".equals(envelope.path("candidates").path(0).path("finishReason").asText()))
+						throw new InvalidModelOutputException("Gemini text output reached its token limit");
+					return validate.apply(extractTextFromStandardResponse(responseBody));
+				} finally {
+					log.info("Gemini text response parsed operation={} parseElapsedMs={}", operation,
+							java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - parseStarted));
 				}
-
-				String extractedText = extractTextFromStandardResponse(responseBody);
-				log.info("Successfully extracted simple text response (length: {}).", extractedText.length());
-				return extractedText;
-
-			} catch (ApiException e) {
-				log.error("Gemini Simple Text API Error on attempt {}: {}", attempt, e.getMessage(), e);
-				return createErrorResponse("Simple Text API Error", e.getMessage());
-			} catch (HttpServerErrorException | ResourceAccessException e) {
-				log.warn("Gemini Simple Text API call failed on attempt {}/{} with retryable error: {}. Retrying...",
-						attempt, MAX_RETRIES, e.getMessage());
-				if (attempt == MAX_RETRIES) {
-					log.error("Gemini Simple Text API call failed after {} attempts.", MAX_RETRIES, e);
-					return createErrorResponse("API Request Failed (Server/Network)", e.getMessage());
-				}
-				sleepForRetry(attempt);
-			} catch (HttpClientErrorException e) {
-				int statusCode = e.getStatusCode().value();
-				if (statusCode == 429 || statusCode == 403) {
-					keyRotationManager.reportError(KeyProvider.GEMINI, currentKey, statusCode);
-				}
-				log.error("Gemini Simple Text API client error: {} - {}", e.getStatusCode(),
-						e.getResponseBodyAsString(), e);
-				String details = parseErrorDetails(e);
-				return createErrorResponse("API Client Error: " + e.getStatusCode(), details);
-			} catch (RestClientResponseException e) {
-				log.error("Gemini Simple Text API REST client error: Status {}, Body: {}", e.getStatusCode(),
-						e.getResponseBodyAsString(), e);
-				return createErrorResponse("API Request Failed (REST Client)", e.getMessage());
+			} catch (HttpClientErrorException.TooManyRequests e) {
+				throw providerRateLimit(targetModel, currentKey, e);
+			} catch (GeminiBudgetExceededException | NonRetryableTaskException e) {
+				throw e;
 			} catch (JsonProcessingException e) {
-				log.error("Error parsing successful Gemini Simple Text response JSON on attempt {}: {}", attempt,
-						e.getMessage(), e);
-				return createErrorResponse("Response Parsing Error", e.getMessage());
-			} catch (RuntimeException e) {
-				log.error("Unexpected runtime error during Gemini Simple Text API processing on attempt {}: {}",
-						attempt, e.getMessage(), e);
-				return createErrorResponse("Simple Text Processing Error", e.getMessage());
+				throw new InvalidModelOutputException("Malformed Gemini text response");
+			} catch (ApiException e) {
+				throw new IllegalStateException("Could not parse Gemini text response", e);
 			}
-		}
-		return createErrorResponse("API Request Failed", "Max retries reached for simple text or unexpected flow.");
+		}, rotationMaxCycles);
 	}
 
 	private String getAudioMimeType(String fileName) {
@@ -1280,19 +1370,25 @@ public class GeminiService {
 		try {
 			long estimatedInputTokens = guardrailService.validateSummaryInput(transcriptText, 0);
 			return rotationService.executeWithRotation(targetModel -> {
+				String currentKey = keyRotationManager.getKey(KeyProvider.GEMINI);
 				try {
-					String currentKey = keyRotationManager.getKey(KeyProvider.GEMINI);
-					reserveGemini("transcript-summary.generateContent", estimatedInputTokens, metadataId);
+					reserveGemini("transcript-summary.generateContent", estimatedInputTokens, metadataId, targetModel);
 					String result = callGeminiTranscriptOnlySummarizationSingleModel(transcriptText, metadataId,
 							targetModel, currentKey, outputType);
 					keyRotationManager.reportSuccess(KeyProvider.GEMINI, currentKey);
 					return result;
+				} catch (HttpClientErrorException.TooManyRequests e) {
+					throw providerRateLimit(targetModel, currentKey, e);
 				} catch (Exception e) {
 					if (e instanceof RuntimeException)
 						throw (RuntimeException) e;
 					throw new RuntimeException(e);
 				}
 			}, rotationMaxCycles);
+		} catch (GeminiBudgetExceededException e) {
+			throw e;
+		} catch (NonRetryableTaskException e) {
+			throw e;
 		} catch (Exception e) {
 			log.error("[{}] Unexpected error during transcript-only summarization: {}", metadataId, e.getMessage(), e);
 			return createErrorResponse("Summarization Error", "Unexpected error: " + e.getMessage());
@@ -1447,7 +1543,8 @@ public class GeminiService {
 						.queryParam("key", currentKey).buildAndExpand(SUMMARIZATION_MODEL_NAME).toUriString();
 
 				try {
-					reserveGemini("recommendations.generateContent", estimatedInputTokens, metadataId);
+					reserveGemini("recommendations.generateContent", estimatedInputTokens, metadataId,
+							SUMMARIZATION_MODEL_NAME);
 					ResponseEntity<String> response = restTemplate.exchange(generateContentUrl, HttpMethod.POST,
 							requestEntity, String.class);
 					keyRotationManager.reportSuccess(KeyProvider.GEMINI, currentKey);

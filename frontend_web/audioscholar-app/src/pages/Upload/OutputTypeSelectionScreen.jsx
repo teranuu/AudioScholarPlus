@@ -1,8 +1,10 @@
+import { cancelProcessing } from '../../services/processingCancellation';
 import { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { API_BASE_URL } from '../../services/authService';
 import { Header } from '../Home/HomePage';
 import { FiCheckCircle, FiFile, FiFileText, FiLoader, FiUpload, FiXCircle } from 'react-icons/fi';
+import { TutorialPanel, useTutorial } from '../../tutorial/Tutorial';
 
 const VALID_AUDIO_TYPES = [
   'audio/mpeg', 'audio/mp3',
@@ -30,6 +32,7 @@ const OutputTypeCard = ({ option, selected, disabled, onSelect }) => (
   <button
     type="button"
     onClick={() => onSelect(option.value)}
+    aria-pressed={selected}
     disabled={disabled}
     className={`text-left border rounded-lg p-4 transition-all duration-150 ${
       selected
@@ -45,6 +48,7 @@ const OutputTypeCard = ({ option, selected, disabled, onSelect }) => (
 const ContinueProcessingButton = ({ disabled, loading }) => (
   <button
     type="submit"
+    data-tutorial="single-submit"
     disabled={disabled}
     className={`w-full bg-[#2D8A8A] text-white py-3 px-4 rounded-lg font-medium flex items-center justify-center gap-2 transition-all duration-200 ease-in-out ${disabled ? 'opacity-50 cursor-not-allowed' : 'hover:bg-[#236b6b] hover:shadow-md transform hover:-translate-y-0.5'}`}
   >
@@ -70,7 +74,39 @@ const OutputTypeSelectionScreen = () => {
   const [loading, setLoading] = useState(false);
   const [audioPreviewUrl, setAudioPreviewUrl] = useState(null);
   const [success, setSuccess] = useState(null);
+  const [cancelling, setCancelling] = useState(false);
+  const [submittedId, setSubmittedId] = useState(null);
+  const uploadRef = useRef(null);
+
+  const cancelUpload = async () => {
+    const request = uploadRef.current;
+    if (cancelling || (!request && !submittedId)) return;
+    if (request) request.cancelRequested = true;
+    setCancelling(true);
+    setError('');
+    try {
+      await cancelProcessing({ kind: 'single-source', uploadKey: request?.key, id: submittedId });
+      request?.controller.abort();
+      uploadRef.current = null;
+      setSubmittedId(null);
+      setLoading(false);
+      setSuccess('Upload and unfinished processing cancelled and deleted.');
+      tutorial.advance({ type: 'singleCancelled', recordingId: request?.acceptedId || submittedId });
+    } catch (error) {
+      if (request) request.cancelRequested = false;
+      if (request?.acceptedId) {
+        setSubmittedId(request.acceptedId);
+        tutorial.advance({ type: 'singleSubmitted', recordingId: request.acceptedId });
+      }
+      if (request?.finished) setLoading(false);
+      setError(error.message);
+    } finally {
+      setCancelling(false);
+    }
+  };
+
   const navigate = useNavigate();
+  const tutorial = useTutorial();
   const audioFileInputRef = useRef(null);
   const pptxFileInputRef = useRef(null);
 
@@ -249,6 +285,9 @@ const OutputTypeSelectionScreen = () => {
 
     console.log("Preparing to upload file(s):", selectedAudioFile.name, "with title:", title.trim());
 
+    const request = { controller: new AbortController(), key: crypto.randomUUID(), cancelRequested: false };
+    uploadRef.current = request;
+    setSubmittedId(null);
     try {
       const UPLOAD_URL = `${API_BASE_URL}api/audio/upload`;
       console.log(`Attempting to upload to: ${UPLOAD_URL}`);
@@ -257,10 +296,14 @@ const OutputTypeSelectionScreen = () => {
         method: 'POST',
         headers: {
           'Authorization': `Bearer ${AuthToken}`,
+          'X-AudioScholar-Client': 'WEB',
+          'X-Upload-Key': request.key,
         },
         body: formData,
+        signal: request.controller.signal,
       });
 
+      if (uploadRef.current !== request) return;
       if (!response.ok) {
         let errorMsg = `Upload failed with status: ${response.status}`;
         try {
@@ -282,7 +325,11 @@ const OutputTypeSelectionScreen = () => {
 
       } else {
         const result = await response.json();
+        request.acceptedId = result.id;
+        if (request.cancelRequested || uploadRef.current !== request) return;
+        setSubmittedId(result.id);
         console.log("Upload successful:", result);
+        tutorial.advance({ type: 'singleSubmitted', recordingId: result.id });
         setSuccess('File(s) uploaded successfully! Processing has started.');
         removeAudioFile(); 
         removePptxFile(); 
@@ -292,17 +339,19 @@ const OutputTypeSelectionScreen = () => {
       }
 
     } catch (err) {
+      if (err.name === 'AbortError' || request.cancelRequested || uploadRef.current !== request) return;
       console.error("Error during file upload:", err);
       setError(`An error occurred during upload: ${err.message}`);
       setSuccess(null);
     } finally {
-      setLoading(false);
+      request.finished = true;
+      if (uploadRef.current === request && !request.cancelRequested) setLoading(false);
     }
   };
 
   const outputTypeError = error.toLowerCase().includes('output type') ? error : '';
   const fileError = outputTypeError ? '' : error;
-  const submitDisabled = !selectedAudioFile || loading || !title.trim() || !outputType;
+  const submitDisabled = !selectedAudioFile || loading || cancelling || !title.trim() || !outputType;
 
   return (
     <div className="relative min-h-screen flex flex-col">
@@ -311,13 +360,16 @@ const OutputTypeSelectionScreen = () => {
           <FiLoader className="animate-spin h-10 w-10 text-white mb-3" />
           <p className="text-white text-lg font-medium">Uploading, please wait...</p>
           <p className="text-gray-300 text-sm mt-1">Navigating away may interrupt the upload.</p>
+          <button type="button" disabled={cancelling} onClick={cancelUpload} className="mt-4 rounded-lg bg-white px-4 py-2 font-medium text-red-700 disabled:opacity-50">{cancelling ? 'Cancelling and deleting…' : 'Cancel upload and delete'}</button>
+          {error && <p role="alert" className="mt-3 max-w-md text-center text-white">{error}</p>}
         </div>
       )}
 
       <title>AudioScholar - Upload Recording</title>
       <Header />
 
-      <main className="flex-grow flex items-center justify-center py-12 bg-gray-50 dark:bg-gray-900 transition-colors duration-200">
+      <main className="flex-grow flex flex-col items-center justify-center py-12 bg-gray-50 dark:bg-gray-900 transition-colors duration-200">
+        <div className="w-full max-w-5xl px-4"><TutorialPanel detail={tutorial.state.step === 0 ? 'Download Source 1, upload it here, choose Notes or Study Material, and submit once.' : 'Use the guided steps to continue your recording review.'} action={tutorial.state.step === 1 && tutorial.state.recordingId ? `/recordings/${tutorial.state.recordingId}` : null} actionLabel="Open submitted recording" /></div>
         <div className="container mx-auto px-4 max-w-4xl">
           <div className="bg-white dark:bg-gray-800 rounded-lg shadow-xl p-8 md:p-10 transition-colors duration-200">
             <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-3 mb-6">
@@ -349,6 +401,11 @@ const OutputTypeSelectionScreen = () => {
             <div className="mb-4">
               <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1 font-semibold">Audio File (Required)</label>
               <div
+                data-tutorial="single-media"
+                data-tutorial-ready={Boolean(selectedAudioFile)}
+                role="button"
+                tabIndex={loading ? -1 : 0}
+                onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); handleAudioClick(); } }}
                 onClick={handleAudioClick}
                 className={`border-2 border-dashed border-gray-300 dark:border-gray-600 rounded-lg p-6 text-center transition-colors duration-200 ${loading ? 'opacity-60 cursor-not-allowed bg-gray-100 dark:bg-gray-700' : 'cursor-pointer hover:bg-gray-100 dark:hover:bg-gray-700 hover:border-teal-400 dark:hover:border-teal-400'}`}
               >
@@ -418,6 +475,10 @@ const OutputTypeSelectionScreen = () => {
                {pptxError && <p className="mt-2 text-sm text-red-600 dark:text-red-400">{pptxError}</p>}
             </div>
 
+            {(submittedId || (!loading && uploadRef.current && error)) && <div className="mb-4 rounded-lg border border-teal-200 p-4 text-sm dark:text-gray-100">
+              {submittedId && <Link className="text-teal-700 dark:text-teal-300 underline mr-4" to={`/recordings/${submittedId}`}>View processing status</Link>}
+              <button type="button" disabled={cancelling} onClick={cancelUpload} className="text-red-600 dark:text-red-300 underline disabled:opacity-50">{cancelling ? 'Cancelling and deleting…' : 'Cancel processing and delete'}</button>
+            </div>}
             <form onSubmit={handleFileUpload} className="space-y-6 border-t border-gray-200 dark:border-gray-700 pt-6">
               <div>
                 <label htmlFor="audio-title" className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">
@@ -427,6 +488,7 @@ const OutputTypeSelectionScreen = () => {
                 <input
                   type="text"
                   id="audio-title"
+                  data-tutorial="single-title"
                   className="w-full px-4 py-2 border border-gray-300 dark:border-gray-600 rounded-lg focus:ring-2 focus:ring-teal-500 focus:border-teal-500 dark:bg-gray-700 dark:text-white transition duration-150 ease-in-out shadow-sm disabled:bg-gray-100 dark:disabled:bg-gray-800 disabled:cursor-not-allowed"
                   placeholder="Enter title for your recording (required)"
                   value={title}
@@ -455,7 +517,7 @@ const OutputTypeSelectionScreen = () => {
                   <label className="block text-sm font-bold text-gray-700 dark:text-gray-300">Output Type</label>
                   <span className="text-xs text-gray-500 dark:text-gray-400">Required</span>
                 </div>
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                <div data-tutorial="single-output" data-tutorial-ready={Boolean(outputType)} className="grid grid-cols-1 md:grid-cols-3 gap-3">
                   {OUTPUT_TYPES.map((option) => (
                     <OutputTypeCard
                       key={option.value}

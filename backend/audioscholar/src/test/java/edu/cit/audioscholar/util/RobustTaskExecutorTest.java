@@ -12,7 +12,17 @@ import edu.cit.audioscholar.exception.NonRetryableTaskException;
 
 class RobustTaskExecutorTest {
 
-	private final RobustTaskExecutor executor = new RobustTaskExecutor();
+	private final RobustTaskExecutor executor = new RobustTaskExecutor(3, 0, 0);
+
+	@Test
+	void cancelledWorkIsNeverRetried() {
+		AtomicInteger attempts = new AtomicInteger();
+		assertThrows(RuntimeException.class, () -> executor.executeWithInfiniteRetry("recording", "save", () -> {
+			attempts.incrementAndGet();
+			throw new RuntimeException(new java.util.concurrent.CancellationException());
+		}));
+		assertEquals(1, attempts.get());
+	}
 
 	@Test
 	void boundedRetryReturnsAfterTransientFailure() {
@@ -51,6 +61,51 @@ class RobustTaskExecutorTest {
 				() -> executor.executeWithRetry("recording-1", "transcribe", 3, 0, (Supplier<String>) () -> {
 					attempts.incrementAndGet();
 					throw new NonRetryableTaskException("invalid request", null);
+				}));
+
+		assertEquals(1, attempts.get());
+	}
+
+	@Test
+	void legacyRetryNamePropagatesLastFailure() {
+		AtomicInteger attempts = new AtomicInteger();
+		RobustTaskExecutor executor = new RobustTaskExecutor(3, 0, 0);
+
+		RuntimeException failure = assertThrows(RuntimeException.class,
+				() -> executor.executeWithInfiniteRetry("recording-1", "transcribe", (Supplier<String>) () -> {
+					attempts.incrementAndGet();
+					throw new RuntimeException("last failure");
+				}));
+
+		assertEquals("last failure", failure.getMessage());
+		assertEquals(3, attempts.get());
+	}
+
+	@Test
+	void legacyRetryNameDoesNotRetryAfterSuccessfulFinalAttempt() {
+		AtomicInteger attempts = new AtomicInteger();
+		RobustTaskExecutor executor = new RobustTaskExecutor(3, 0, 0);
+
+		String result = executor.executeWithInfiniteRetry("recording-1", "transcribe", () -> {
+			if (attempts.incrementAndGet() < 3) {
+				throw new RuntimeException("temporary failure");
+			}
+			return "done";
+		});
+
+		assertEquals("done", result);
+		assertEquals(3, attempts.get());
+	}
+
+	@Test
+	void legacyRetryNameStopsImmediatelyForPermanentFailure() {
+		AtomicInteger attempts = new AtomicInteger();
+		RobustTaskExecutor executor = new RobustTaskExecutor(3, 0, 0);
+
+		assertThrows(NonRetryableTaskException.class,
+				() -> executor.executeWithInfiniteRetry("recording-1", "transcribe", (Supplier<String>) () -> {
+					attempts.incrementAndGet();
+					throw new NonRetryableTaskException("invalid request");
 				}));
 
 		assertEquals(1, attempts.get());
