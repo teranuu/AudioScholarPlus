@@ -2,7 +2,9 @@
 
 AudioScholarPlus turns lecture recordings and uploaded materials into study content. The repository contains a Spring Boot API, a React web app, and an Android app. Recordings and generated content are stored through Nhost Storage and Firebase Firestore; AI processing uses Gemini, with an optional Deepgram transcription provider.
 
-<img src="logo/audioscholar_plus_transparent.png" alt="AudioScholarPlus logo" width="360">
+<p align="center">
+  <img src="logo/audioscholar_plus_transparent.png" alt="AudioScholarPlus logo" width="360">
+</p>
 
 ## What the apps do
 
