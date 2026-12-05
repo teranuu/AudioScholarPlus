@@ -93,7 +93,7 @@ For local backend testing, update `LOCAL_URL` in [`ServerConnectionManager.kt`](
 
 Project specifications and research material are in [`docs`](docs). The original [use case and interface designs](https://www.figma.com/design/5cqAE14jvnfFDlKbqHObr7/AudioScholar?node-id=24-2315) are on Figma.
 
-Adviser and lead: Ralph P. Laviste. Group adviser: Jasmine A. Tulin. Proponents: Math Lee L. Biacolo, John Duterte Terence, John Nathan Orlanes, Claive Justin Barrientos, and Christian Brent Alpez.
+Adviser and lead: Ralph P. Laviste. Group adviser: Ralph P. Laviste. Proponents: Denn Anton Marc B. Cayacap, Theodore Benjamin O. Narsico, Andre C. Policios, Cydric Luis C. Racaza
 
 ## License
 
